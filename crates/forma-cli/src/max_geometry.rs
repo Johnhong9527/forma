@@ -2154,6 +2154,188 @@ struct StackModifier<'a> {
     application: Option<Chunk<'a>>,
 }
 
+const EDIT_POLY: u64 = 0x71a075b779aa6e1d;
+const EDIT_POLY_TRANSFORM: u32 = 0x35;
+const EDIT_POLY_MATERIAL: u32 = 0x46;
+
+fn edit_poly_offsets(operation: &Chunk<'_>, local: &Chunk<'_>) -> Result<Vec<Vec3>, String> {
+    let operation = fields(operation)?;
+    let [basic] = operation.as_slice() else {
+        return Err("Unsupported MAX Edit Poly transform payload".into());
+    };
+    if basic.id != 0x0600 {
+        return Err("Missing MAX Edit Poly transform settings".into());
+    }
+    let settings = fields(basic)?;
+    let [selection, constrain, preserve, maps, level] = settings.as_slice() else {
+        return Err("Unsupported MAX Edit Poly transform settings".into());
+    };
+    if (selection.id, selection.payload) != (0x0400, &[])
+        || (constrain.id, constrain.payload) != (0x0410, &14_u64.to_le_bytes())
+        || (preserve.id, preserve.payload) != (0x0410, &71_u64.to_le_bytes())
+        || !matches!((level.id, level.payload), (0x0450, [0 | 4, 0, 0, 0]))
+        || maps.id != 0x0440
+    {
+        return Err("Unsupported MAX Edit Poly transform constraints or mapping".into());
+    }
+    let maps = fields(maps)?;
+    let [origin, mask] = maps.as_slice() else {
+        return Err("Unsupported MAX Edit Poly preserve-map settings".into());
+    };
+    if (origin.id, origin.payload) != (0x0500, &[1]) || (mask.id, mask.payload) != (0x0510, &[0]) {
+        return Err("Unsupported MAX Edit Poly preserve-map settings".into());
+    }
+
+    let local = fields(local)?;
+    let [count, offsets, node] = local.as_slice() else {
+        return Err("Unsupported MAX Edit Poly transform local data".into());
+    };
+    let count = match (count.id, count.payload) {
+        (0x12c3, [a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]) as usize,
+        _ => return Err("Missing MAX Edit Poly transform vertex count".into()),
+    };
+    if offsets.id != 0x12c4
+        || offsets.payload.len() % 12 != 0
+        || offsets.payload.len() / 12 != count
+        || node.id != 0x12c5
+    {
+        return Err("Invalid MAX Edit Poly offset count".into());
+    }
+    offsets.payload.chunks_exact(12).map(mesh_point).collect()
+}
+
+fn edit_poly_material(operation: &Chunk<'_>) -> Result<(), String> {
+    let parts = fields(operation)?;
+    let [basic] = parts.as_slice() else {
+        return Err("Unsupported MAX Edit Poly material payload".into());
+    };
+    if basic.id != 0x0600 {
+        return Err("Missing MAX Edit Poly material settings".into());
+    }
+    let settings = fields(basic)?;
+    let [selection, material, level] = settings.as_slice() else {
+        return Err("Unsupported MAX Edit Poly material settings".into());
+    };
+    if selection.id != 0x0400
+        || !matches!(
+            (material.id, material.payload),
+            (0x0410, [0x3a, 0, 0, 0, _, _, 0, 0])
+        )
+        || !matches!((level.id, level.payload), (0x0450, [0 | 4, 0, 0, 0]))
+    {
+        return Err("Unsupported MAX Edit Poly material settings".into());
+    }
+    // This operation changes face material IDs, which MAX previews omit.
+    // Its captured face selection and edits to those IDs leave geometry intact.
+    Ok(())
+}
+
+fn apply_edit_poly(
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+    stored_poly_order: bool,
+) -> Result<bool, String> {
+    let parts = fields(modifier)?;
+    if parts
+        .iter()
+        .any(|part| matches!(part.id, 0x0130 | 0x0138 | 0x0140 | 0x0148))
+    {
+        return Err("Unsupported animated MAX Edit Poly transforms".into());
+    }
+    let app = fields(application)?;
+    let data = chunks(value(&app, 0x2512).ok_or("Missing MAX Edit Poly operation history")?)?;
+    let [
+        vertices,
+        edges,
+        faces,
+        hidden_vertices,
+        hidden_faces,
+        paint,
+        history @ ..,
+    ] = data.as_slice()
+    else {
+        return Err("Incomplete MAX Edit Poly operation history".into());
+    };
+    if [
+        vertices.id,
+        edges.id,
+        faces.id,
+        hidden_vertices.id,
+        hidden_faces.id,
+        paint.id,
+    ] != [0x0200, 0x0210, 0x0220, 0x0224, 0x0228, 0x0240]
+        || !paint.payload.is_empty()
+    {
+        return Err("Unsupported MAX Edit Poly selection or paint records".into());
+    }
+    let mut operations = history.iter();
+    let mut moves = Vec::new();
+    let mut material_changed = false;
+    while let Some(record) = operations.next() {
+        match record.id {
+            0x0271 if record.payload.is_empty() && operations.len() == 0 => {}
+            0x0230 => {
+                let [a, b, c, d] = record.payload else {
+                    return Err("Invalid MAX Edit Poly operation ID".into());
+                };
+                let id = u32::from_le_bytes([*a, *b, *c, *d]);
+                let operation = operations
+                    .next()
+                    .filter(|next| next.id == 0x0234)
+                    .ok_or("Missing MAX Edit Poly operation payload")?;
+                match id {
+                    EDIT_POLY_TRANSFORM => {
+                        let local = operations
+                            .next()
+                            .filter(|next| next.id == 0x0238)
+                            .ok_or("Missing MAX Edit Poly transform offsets")?;
+                        moves.push(edit_poly_offsets(operation, local)?);
+                    }
+                    EDIT_POLY_MATERIAL => {
+                        edit_poly_material(operation)?;
+                        material_changed = true;
+                    }
+                    _ => return Err(format!("Unsupported MAX Edit Poly operation {id:#x}")),
+                }
+            }
+            0x0260 | 0x0268 => return Err("Unsupported active MAX Edit Poly operation".into()),
+            _ => {
+                return Err(format!(
+                    "Unsupported MAX Edit Poly local record {:#x}",
+                    record.id
+                ));
+            }
+        }
+    }
+    if moves.is_empty() {
+        return Ok(material_changed);
+    }
+    let context = modifier_context(value(&app, 0x2510).ok_or("Missing MAX Edit Poly context")?)?;
+    for offsets in &moves {
+        if offsets.len() != mesh.verts.len() {
+            return Err("MAX Edit Poly offsets do not match the input vertex count".into());
+        }
+        if !stored_poly_order && offsets.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err("MAX Edit Poly requires stored polygon vertex order".into());
+        }
+        // The sample's offset space is unambiguous when the context leaves
+        // each offset unchanged. Other bases need a native comparison.
+        if offsets.iter().any(|&offset| {
+            let changed = offset.mul_mat3(&context.linear) - offset;
+            changed.len_sq() > offset.len_sq() * 1e-12
+        }) {
+            return Err("Unsupported rotated or scaled MAX Edit Poly offsets".into());
+        }
+    }
+    for offsets in moves {
+        for (vertex, offset) in mesh.verts.iter_mut().zip(offsets) {
+            *vertex = *vertex + offset;
+        }
+    }
+    Ok(material_changed)
+}
+
 fn modifier_stack<'scene, 'data>(
     scene: &'scene Scene<'data>,
     mut object: &'scene Chunk<'data>,
@@ -2917,6 +3099,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         };
         (mesh, upper)
     };
+    let mut edited_material = false;
     for entry in upper.iter().rev() {
         let modifier = scene.get(entry.reference)?;
         match scene.guid(modifier) {
@@ -2938,6 +3121,16 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     _ => 4,
                 };
                 apply_ffd(scene, modifier, application, &mut mesh, size)?;
+            }
+            Some(EDIT_POLY) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX Edit Poly modifier context")?;
+                let stored_poly_order =
+                    matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a));
+                edited_material |=
+                    apply_edit_poly(modifier, application, &mut mesh, stored_poly_order)?;
             }
             Some(0xf72b1) => {
                 let result = entry
@@ -2982,6 +3175,9 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join("/");
+    if edited_material {
+        eprintln!("WARNING: {name}: Edit Poly face material ID changes were not imported");
+    }
     if node_reference(node, 3)?.is_some() {
         eprintln!("WARNING: {name}: source material was not imported");
     }
@@ -3246,6 +3442,126 @@ mod tests {
             Vec3::ZERO,
             Vec3::ZERO
         ));
+    }
+
+    #[test]
+    fn edit_poly_replays_committed_vertex_offsets_without_reordering_faces() {
+        fn chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+            let mut out = id.to_le_bytes().to_vec();
+            let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+            out.extend(size.to_le_bytes());
+            out.extend(data);
+            out
+        }
+        let maps = [chunk(0x0500, &[1], false), chunk(0x0510, &[0], false)].concat();
+        let settings = [
+            chunk(0x0400, &[], true),
+            chunk(0x0410, &14_u64.to_le_bytes(), false),
+            chunk(0x0410, &71_u64.to_le_bytes(), false),
+            chunk(0x0440, &maps, true),
+            chunk(0x0450, &0_u32.to_le_bytes(), false),
+        ]
+        .concat();
+        let movement = |vectors: [[f32; 3]; 3], count: u32| {
+            let bytes: Vec<_> = vectors
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let offsets = [
+                chunk(0x12c3, &count.to_le_bytes(), false),
+                chunk(0x12c4, &bytes, false),
+                chunk(0x12c5, &[0, 0], false),
+            ]
+            .concat();
+            [
+                chunk(0x0230, &EDIT_POLY_TRANSFORM.to_le_bytes(), false),
+                chunk(0x0234, &chunk(0x0600, &settings, true), true),
+                chunk(0x0238, &offsets, true),
+            ]
+            .concat()
+        };
+        let material = [
+            chunk(0x0400, &[], true),
+            chunk(0x0410, &[0x3a, 0, 0, 0, 1, 0, 0, 0], false),
+            chunk(0x0450, &0_u32.to_le_bytes(), false),
+        ]
+        .concat();
+        let header: Vec<_> = [0x0200, 0x0210, 0x0220, 0x0224, 0x0228, 0x0240]
+            .into_iter()
+            .flat_map(|tag| chunk(tag, &[], false))
+            .collect();
+        let original = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let uv = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let replay = |history: Vec<u8>, matrix: [f32; 13], stored_order: bool| {
+            let context: Vec<_> = matrix.into_iter().flat_map(f32::to_le_bytes).collect();
+            let data = [
+                chunk(0x2510, &context, false),
+                chunk(0x2512, &[header.clone(), history].concat(), true),
+            ]
+            .concat();
+            let app = Chunk {
+                id: 0x2500,
+                payload: &data,
+                is_container: true,
+            };
+            let modifier = Chunk {
+                id: 0,
+                payload: &[],
+                is_container: true,
+            };
+            let mut mesh = PolyMesh::new();
+            for vertex in original {
+                mesh.add_vert(vertex);
+            }
+            let face = mesh.add_face(vec![0, 1, 2], 0, None);
+            mesh.faces[face].uvs = uv.clone();
+            let result = apply_edit_poly(&modifier, &app, &mut mesh, stored_order);
+            (result, mesh)
+        };
+        let unchanged_x = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 7.0, 8.0, 9.0, 0.0,
+        ];
+        let first = movement([[3.0, 0.0, 0.0], [0.0; 3], [5.0, 0.0, 0.0]], 3);
+        let history = [
+            first.clone(),
+            chunk(0x0230, &EDIT_POLY_MATERIAL.to_le_bytes(), false),
+            chunk(0x0234, &chunk(0x0600, &material, true), true),
+            movement([[1.0, 0.0, 0.0]; 3], 3),
+        ]
+        .concat();
+        let (result, mesh) = replay(history, unchanged_x, true);
+        assert!(result.unwrap());
+        assert_eq!(
+            mesh.verts,
+            [
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(6.0, 1.0, 0.0)
+            ]
+        );
+        assert_eq!(mesh.faces[0].verts.as_slice(), &[0, 1, 2]);
+        assert_eq!(mesh.faces[0].uvs, uv);
+        for (history, stored_order) in [
+            (first.clone(), false),
+            ([first.clone(), movement([[0.0; 3]; 3], 2)].concat(), true),
+            (
+                [first.clone(), movement([[0.0, 1.0, 0.0]; 3], 3)].concat(),
+                true,
+            ),
+            (
+                [first, chunk(0x0260, &0x29_u32.to_le_bytes(), false)].concat(),
+                true,
+            ),
+        ] {
+            let (result, mesh) = replay(history, unchanged_x, stored_order);
+            assert!(result.is_err());
+            assert_eq!(mesh.verts, original);
+        }
     }
 
     #[test]

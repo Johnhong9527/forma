@@ -51,6 +51,15 @@ record above a single-segment capped Circle Extrude when the entire end
 ring is shifted along the extrusion axis. Other vertex edits and topology
 changes in this modifier are unsupported.
 
+For Edit Poly, the converter replays the observed committed static transform
+records in order. Non-uniform offsets require a mesh with saved polygon
+vertex order. The context must leave the displacement vectors unchanged,
+and the number of offsets must match the input geometry. The preview
+preserves UV coordinates for the supported transform mode. Saved face
+material ID changes produce a warning. Active edits, animations, and
+topology-changing operations remain unsupported. See
+[Autodesk's Edit Poly operation IDs](https://help.autodesk.com/cloudhelp/2026/ENU/MAXDEV-CPP-API-REF/i_e_poly_mod_8h.html).
+
 Legacy Bevel supports straight, single-segment levels with morph caps on
 coplanar convex outlines, including holes. It uses the saved cumulative
 outline offsets and level heights, shrinks holes when material expands,

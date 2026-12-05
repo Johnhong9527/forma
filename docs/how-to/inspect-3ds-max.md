@@ -74,13 +74,15 @@ topology-changing operations remain unsupported. See
 [Autodesk's Edit Poly operation IDs](https://help.autodesk.com/cloudhelp/2026/ENU/MAXDEV-CPP-API-REF/i_e_poly_mod_8h.html).
 
 Legacy Bevel supports straight, single-segment levels with morph caps on
-coplanar convex outlines, including holes. It uses the saved cumulative
-outline offsets and level heights, shrinks holes when material expands,
-and triangulates each cap separately. Offsets that collapse or touch other
-outlines are rejected. A zero-height offset creates a planar shelf when
-it does not overlap another shelf or an end cap. Curvature, concave
-outlines, height reversals, smoothing and intersection correction are
-unsupported.
+simple coplanar outlines, including concave outlines and holes. It uses
+the saved cumulative outline offsets and level heights, shrinks holes
+when material expands, and triangulates each cap separately. Redundant
+collinear samples can be removed before offsetting. The converter checks
+the extended layouts for boundary contact throughout each offset,
+including between saved levels. Collapsed or intersecting outlines are
+rejected. A zero-height offset creates a planar shelf when it does not
+overlap another shelf or an end cap. Curved level transitions, height
+reversals, smoothing and automatic intersection correction are unsupported.
 The generated UVs are suitable for basic previews. See the
 [Autodesk Bevel modifier reference](https://help.autodesk.com/cloudhelp/2023/ENU/3DSMax-Modifiers/files/GUID-B6EE1235-A845-4092-8488-ECC2513A12BC.htm)
 for the level behavior.

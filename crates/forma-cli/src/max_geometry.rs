@@ -1098,7 +1098,11 @@ fn bevel_levels(
     Ok(levels)
 }
 
-fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>, String> {
+fn offset_bevel_ring(
+    outline: &[[f64; 2]],
+    offset: f64,
+    convex: bool,
+) -> Result<Vec<[f64; 2]>, String> {
     let n = outline.len();
     if n < 3 || !offset.is_finite() {
         return Err("Invalid Bevel offset input".into());
@@ -1154,12 +1158,14 @@ fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>
         out.push(x);
     }
 
-    // Every new vertex must lie in every shifted half-plane.
-    for &x in &out {
-        for k in 0..n {
-            let d = [x[0] - bases[k][0], x[1] - bases[k][1]];
-            if dot(d, normals[k]) > eps {
-                return Err("Bevel offset exceeds its valid half-planes".into());
+    if convex {
+        // Every new vertex must lie in every shifted half-plane.
+        for &x in &out {
+            for k in 0..n {
+                let d = [x[0] - bases[k][0], x[1] - bases[k][1]];
+                if dot(d, normals[k]) > eps {
+                    return Err("Bevel offset exceeds its valid half-planes".into());
+                }
             }
         }
     }
@@ -1177,6 +1183,123 @@ fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>
     }
 
     Ok(out)
+}
+
+fn bevel_outline_is_convex(outline: &[Vec3]) -> bool {
+    let first = outline[0];
+    let span = outline
+        .iter()
+        .map(|&p| (p - first).len())
+        .fold(0.0, f64::max);
+    let tolerance = (span * span * 1e-12).max(1e-16);
+    loop_edges(outline).all(|(a, b)| {
+        outline
+            .iter()
+            .filter(|&&p| p != a && p != b)
+            .all(|&p| (b - a).cross(p - a).z > tolerance)
+    })
+}
+
+fn remove_bevel_collinear_points(outline: &mut Vec<Vec3>) {
+    let mut i = 0;
+    let mut checked = 0;
+    while outline.len() > 3 && checked < outline.len() {
+        let len = outline.len();
+        let left = outline[i] - outline[(i + len - 1) % len];
+        let right = outline[(i + 1) % len] - outline[i];
+        if left.dot(right) > 0.0
+            && left.cross(right).len_sq() <= 1e-16 * left.len_sq() * right.len_sq()
+        {
+            outline.remove(i);
+            i = (i + outline.len() - 1) % outline.len();
+            checked = 0;
+        } else {
+            i = (i + 1) % len;
+            checked += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MovingBevelEdge {
+    start: [Vec3; 2],
+    end: [Vec3; 2],
+    contour: usize,
+    corner: usize,
+    count: usize,
+}
+
+fn bevel_vertex_touches_edge(p0: Vec3, p1: Vec3, edge: MovingBevelEdge) -> bool {
+    let [a, b] = edge.start;
+    let [c, d] = edge.end;
+    let direction = Vec3::new(b.x - a.x, b.y - a.y, 0.0).normalized();
+    let left = p0 - a;
+    let right = p1 - c;
+    let eps = ((b - a).len() + (d - c).len()).max(1.0) * 1e-9;
+    let sides = [direction.cross(left).z, direction.cross(right).z];
+    // Orientations and endpoint projections are linear because the edge
+    // stays parallel throughout the offset. Clip the time interval to
+    // the four inequalities for point-on-segment contact.
+    let mut lo: f64 = 0.0;
+    let mut hi: f64 = 1.0;
+    for (from, to) in [
+        (sides[0], sides[1]),
+        (-sides[0], -sides[1]),
+        (-direction.dot(left), -direction.dot(right)),
+        (direction.dot(p0 - b), direction.dot(p1 - d)),
+    ] {
+        if from > eps && to > eps {
+            return false;
+        }
+        if from > eps {
+            lo = lo.max((from - eps) / (from - to));
+        } else if to > eps {
+            hi = hi.min((eps - from) / (to - from));
+        }
+    }
+    lo <= hi
+}
+
+fn validate_bevel_transition(
+    from: &[Vec<Vec3>],
+    to: &[Vec<Vec3>],
+    checks: &mut usize,
+) -> Result<(), String> {
+    let mut edges = Vec::new();
+    for (contour, (start, end)) in from.iter().zip(to).enumerate() {
+        edges.extend(loop_edges(start).zip(loop_edges(end)).enumerate().map(
+            |(corner, ((a, b), (c, d)))| MovingBevelEdge {
+                start: [a, b],
+                end: [c, d],
+                contour,
+                corner,
+                count: start.len(),
+            },
+        ));
+    }
+    *checks += edges.len() * edges.len().saturating_sub(1) / 2;
+    if *checks > 4_000_000 {
+        return Err("Bevel contour checks exceed the mesh budget".into());
+    }
+    for (i, &edge) in edges.iter().enumerate() {
+        for &other in &edges[..i] {
+            if edge.contour == other.contour
+                && (edge.corner.abs_diff(other.corner) == 1
+                    || edge.corner.abs_diff(other.corner) == edge.count - 1)
+            {
+                continue;
+            }
+            if edges_meet(edge.start[0], edge.start[1], other.start[0], other.start[1])
+                || (0..2).any(|k| {
+                    bevel_vertex_touches_edge(edge.start[k], edge.end[k], other)
+                        || bevel_vertex_touches_edge(other.start[k], other.end[k], edge)
+                })
+            {
+                return Err("Bevel outlines intersect or touch during an offset".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<PolyMesh, String> {
@@ -1206,6 +1329,7 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
     {
         return Err("Unsupported non-planar Bevel outline".into());
     }
+    let mut extended = false;
     for outline in &mut outlines {
         let first = outline[0];
         if loop_edges(outline)
@@ -1215,32 +1339,28 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
         {
             outline.reverse();
         }
-        let span = outline
-            .iter()
-            .map(|&p| (p - first).len())
-            .fold(0.0, f64::max);
-        let tolerance = (span * span * 1e-12).max(1e-16);
-        if !loop_edges(outline).all(|(a, b)| {
-            outline
-                .iter()
-                .filter(|&&p| p != a && p != b)
-                .all(|&p| (b - a).cross(p - a).z > tolerance)
-        }) {
-            return Err("Unsupported Bevel outline with flat, concave or crossing edges".into());
+        if !bevel_outline_is_convex(outline) {
+            extended = true;
+            remove_bevel_collinear_points(outline);
         }
     }
+    let convex: Vec<_> = outlines
+        .iter()
+        .map(|o| bevel_outline_is_convex(o))
+        .collect();
     let layout = classify_profiles(&outlines)?;
-    let mut rings = Vec::with_capacity(settings.levels.len());
+    let mut rings: Vec<Vec<Vec<Vec3>>> = Vec::with_capacity(settings.levels.len());
+    let mut checks = 0;
     for &(height, offset) in &settings.levels {
         let mut level = Vec::with_capacity(outlines.len());
-        for (outline, &hole) in outlines.iter().zip(&layout.is_hole) {
+        for ((outline, &hole), &convex) in outlines.iter().zip(&layout.is_hole).zip(&convex) {
             let anchor = outline[0];
             let points: Vec<_> = outline
                 .iter()
                 .map(|p| [p.x - anchor.x, p.y - anchor.y])
                 .collect();
             let signed_offset = if hole { -offset } else { offset };
-            let expanded = offset_convex_ring(&points, signed_offset)?;
+            let expanded = offset_bevel_ring(&points, signed_offset, convex)?;
             level.push(
                 expanded
                     .into_iter()
@@ -1254,6 +1374,9 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
         // is therefore safe when its endpoint levels have the same nesting.
         if outlines.len() > 1 && classify_profiles(&level)?.parents != layout.parents {
             return Err("Bevel changes its outline nesting".into());
+        }
+        if extended {
+            validate_bevel_transition(rings.last().unwrap_or(&outlines), &level, &mut checks)?;
         }
         rings.push(level);
     }
@@ -4200,6 +4323,57 @@ mod tests {
         let input = Vec3::new(-2.0, 3.0, 1.25);
         let restored = transform.inverse().unwrap().apply(transform.apply(input));
         assert!((restored - input).len() < 1e-12);
+    }
+
+    #[test]
+    fn bevel_keeps_a_concave_notch_and_removes_a_collinear_sample() {
+        let outline = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 4.0),
+            (0.0, 4.0),
+        ]
+        .into_iter()
+        .map(|(x, y)| Vec3::new(x, y, 0.0))
+        .collect();
+        let settings = Bevel {
+            levels: vec![(0.0, 0.0), (1.0, 0.25)],
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        };
+        let mesh = mesh_for_bevel(vec![outline], &settings).unwrap();
+        assert_eq!(mesh.verts.len(), 12);
+        assert_eq!(mesh.faces.len(), 14);
+        let mut areas = [0.0; 2];
+        for face in &mesh.faces {
+            assert_eq!(face.verts.len(), face.uvs.len());
+            if let [a, b, c] = face.verts.as_slice() {
+                let [a, b, c] = [mesh.verts[*a], mesh.verts[*b], mesh.verts[*c]];
+                assert!(!inside_loop(Vec3::new(2.0, 2.0, a.z), &[a, b, c]));
+                areas[a.z as usize] += (b - a).cross(c - a).z.abs() * 0.5;
+            }
+        }
+        assert_eq!(areas, [7.0, 11.25]);
+    }
+
+    #[test]
+    fn bevel_rejects_contact_between_simple_endpoint_outlines() {
+        let square = |x: f64| {
+            [(x, 0.0), (x + 1.0, 0.0), (x + 1.0, 1.0), (x, 1.0)]
+                .map(|(x, y)| Vec3::new(x, y, 0.0))
+                .to_vec()
+        };
+        let from = [square(0.0), square(3.0)];
+        let to = [square(3.0), square(0.0)];
+        assert!(classify_profiles(&from).is_ok());
+        assert!(classify_profiles(&to).is_ok());
+        assert!(validate_bevel_transition(&from, &to, &mut 0).is_err());
+        let separated = [square(1.0), square(4.0)];
+        assert!(validate_bevel_transition(&from, &separated, &mut 0).is_ok());
     }
 
     #[test]

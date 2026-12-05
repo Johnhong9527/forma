@@ -4361,6 +4361,32 @@ mod tests {
     }
 
     #[test]
+    fn bevel_rejects_a_notch_that_closes_during_expansion() {
+        let outline: Vec<_> = [
+            (0.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 3.0),
+            (2.0, 3.0),
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 3.0),
+        ]
+        .into_iter()
+        .map(|(x, y)| Vec3::new(x, y, 0.0))
+        .collect();
+        let mut settings = Bevel {
+            levels: vec![(0.0, 0.0), (1.0, 0.49)],
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        };
+        assert!(mesh_for_bevel(vec![outline.clone()], &settings).is_ok());
+        settings.levels[1].1 = 0.51;
+        assert!(mesh_for_bevel(vec![outline], &settings).is_err());
+    }
+
+    #[test]
     fn bevel_rejects_contact_between_simple_endpoint_outlines() {
         let square = |x: f64| {
             [(x, 0.0), (x + 1.0, 0.0), (x + 1.0, 1.0), (x, 1.0)]

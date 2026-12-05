@@ -622,15 +622,13 @@ fn edges_meet(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> bool {
     side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
 }
 
-fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<PolyMesh, String> {
-    let count: usize = loops.iter().map(Vec::len).sum();
-    if loops.is_empty()
-        || loops.iter().any(|outline| outline.len() < 3)
-        || count > 20_000
-        || count.saturating_mul(settings.segments) > 500_000
-    {
-        return Err("MAX spline is degenerate or exceeds the mesh budget".into());
-    }
+struct ProfileLayout {
+    areas: Vec<f64>,
+    parents: Vec<Option<usize>>,
+    is_hole: Vec<bool>,
+}
+
+fn classify_profiles(loops: &[Vec<Vec3>]) -> Result<ProfileLayout, String> {
     let areas: Vec<f64> = loops
         .iter()
         .map(|outline| {
@@ -681,11 +679,49 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
             hole
         })
         .collect();
+    Ok(ProfileLayout {
+        areas,
+        parents,
+        is_hole,
+    })
+}
+
+fn mesh_for_profiles(loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<PolyMesh, String> {
+    let count: usize = loops.iter().map(Vec::len).sum();
+    if loops.is_empty()
+        || loops.iter().any(|outline| outline.len() < 3)
+        || count > 20_000
+        || count.saturating_mul(settings.segments) > 500_000
+    {
+        return Err("MAX spline is degenerate or exceeds the mesh budget".into());
+    }
+    let layout = classify_profiles(&loops)?;
+    build_profile_mesh(loops, layout, settings, None)
+}
+
+fn build_profile_mesh(
+    mut loops: Vec<Vec<Vec3>>,
+    layout: ProfileLayout,
+    settings: &Extrude,
+    mut levels: Option<Vec<Vec<Vec<Vec3>>>>,
+) -> Result<PolyMesh, String> {
+    use std::ops::Range;
+    let count: usize = loops.iter().map(Vec::len).sum();
+    let ProfileLayout {
+        areas,
+        parents,
+        is_hole,
+    } = layout;
     let mut contour = Vec::with_capacity(count);
     let mut ranges = Vec::with_capacity(loops.len());
     for (index, outline) in loops.iter_mut().enumerate() {
         if (areas[index] < 0.0) != is_hole[index] {
             outline.reverse();
+            if let Some(levels) = &mut levels {
+                for level in levels {
+                    level[index].reverse();
+                }
+            }
         }
         let start = contour.len();
         contour.extend(outline.iter().copied());
@@ -702,16 +738,23 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
             mesh.faces[face].uvs = uv;
         }
     };
-    for ring in 0..=settings.segments {
-        for corner in &contour {
-            mesh.add_vert(
-                *corner
-                    + Vec3::new(
-                        0.0,
-                        0.0,
-                        settings.amount * ring as f64 / settings.segments as f64,
-                    ),
-            );
+    let actual_caps = levels.is_some();
+    if let Some(levels) = levels {
+        for corner in levels.into_iter().flatten().flatten() {
+            mesh.add_vert(corner);
+        }
+    } else {
+        for ring in 0..=settings.segments {
+            for corner in &contour {
+                mesh.add_vert(
+                    *corner
+                        + Vec3::new(
+                            0.0,
+                            0.0,
+                            settings.amount * ring as f64 / settings.segments as f64,
+                        ),
+                );
+            }
         }
     }
     for range in &ranges {
@@ -738,7 +781,7 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
             }
         }
     }
-    if settings.cap_start || settings.cap_end {
+    let cap_triangles = |contour: &[Vec3], ranges: &[Range<usize>]| -> Result<Vec<usize>, String> {
         let mut triangles = Vec::new();
         for (outer, range) in ranges.iter().enumerate() {
             if is_hole[outer] {
@@ -763,18 +806,14 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
             }
             triangles.extend(cap.into_iter().map(|index| points[index]));
         }
-        let min_x = contour.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        let min_y = contour.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-        let width = contour
-            .iter()
-            .map(|p| p.x)
-            .fold(f64::NEG_INFINITY, f64::max)
-            - min_x;
-        let height = contour
-            .iter()
-            .map(|p| p.y)
-            .fold(f64::NEG_INFINITY, f64::max)
-            - min_y;
+        Ok(triangles)
+    };
+    if settings.cap_start || settings.cap_end {
+        let fixed = if actual_caps {
+            None
+        } else {
+            Some(cap_triangles(&contour, &ranges)?)
+        };
         for (enabled, layer, reverse) in [
             (settings.cap_start, 0, true),
             (settings.cap_end, settings.segments, false),
@@ -782,8 +821,28 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
             if !enabled {
                 continue;
             }
+            let cap_positions;
+            let cap = if actual_caps {
+                // Own cap positions so that adding faces does not borrow the mesh twice.
+                cap_positions = mesh.verts[layer * count..(layer + 1) * count].to_vec();
+                cap_positions.as_slice()
+            } else {
+                &contour
+            };
+            let cap_indices;
+            let triangles = match &fixed {
+                Some(triangles) => triangles,
+                None => {
+                    cap_indices = cap_triangles(cap, &ranges)?;
+                    &cap_indices
+                }
+            };
+            let min_x = cap.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let min_y = cap.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let width = cap.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) - min_x;
+            let height = cap.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) - min_y;
             for tri in triangles.chunks_exact(3) {
-                let [a, b, c] = [contour[tri[0]], contour[tri[1]], contour[tri[2]]];
+                let [a, b, c] = [cap[tri[0]], cap[tri[1]], cap[tri[2]]];
                 let mut tri = tri.to_vec();
                 if ((b - a).cross(c - a).z > 0.0) == reverse {
                     tri.reverse();
@@ -792,8 +851,8 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
                     .iter()
                     .map(|i| {
                         [
-                            ((contour[*i].x - min_x) / width) as f32,
-                            ((contour[*i].y - min_y) / height) as f32,
+                            ((cap[*i].x - min_x) / width) as f32,
+                            ((cap[*i].y - min_y) / height) as f32,
                         ]
                     })
                     .collect();
@@ -951,47 +1010,87 @@ fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>
 }
 
 fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<PolyMesh, String> {
-    if outlines.len() != 1 {
-        return Err("Unsupported Bevel with multiple outlines".into());
-    }
-    let mut outline = outlines.pop().unwrap();
-    if !(3..=1024).contains(&outline.len()) {
+    let Some(origin) = outlines
+        .first()
+        .and_then(|outline| outline.first())
+        .copied()
+    else {
+        return Err("Bevel has no outlines".into());
+    };
+    if outlines
+        .iter()
+        .any(|outline| !(3..=1024).contains(&outline.len()))
+        || outlines.iter().map(Vec::len).sum::<usize>() > 20_000
+    {
         return Err("Unsupported Bevel contour size".into());
     }
-    let origin = outline[0];
-    let span = outline
+    let span = outlines
         .iter()
-        .map(|&p| (p - origin).len())
+        .flatten()
+        .map(|&point| (point - origin).len())
         .fold(0.0, f64::max);
-    if outline
+    if outlines
         .iter()
+        .flatten()
         .any(|p| (p.z - origin.z).abs() > (span * 1e-6).max(1e-7))
     {
         return Err("Unsupported non-planar Bevel outline".into());
     }
-    let signed_area: f64 = loop_edges(&outline)
-        .map(|(a, b)| (a - origin).cross(b - origin).z)
-        .sum();
-    if signed_area < 0.0 {
-        outline.reverse();
-    }
-    let is_strictly_convex = loop_edges(&outline).all(|(a, b)| {
-        outline
+    for outline in &mut outlines {
+        let first = outline[0];
+        if loop_edges(outline)
+            .map(|(a, b)| (a - first).cross(b - first).z)
+            .sum::<f64>()
+            < 0.0
+        {
+            outline.reverse();
+        }
+        let span = outline
             .iter()
-            .filter(|&&p| p != a && p != b)
-            .all(|&p| (b - a).cross(p - a).z > (span * span * 1e-12).max(1e-16))
-    });
-    if !is_strictly_convex {
-        return Err("Unsupported Bevel outline with flat, concave or crossing edges".into());
+            .map(|&p| (p - first).len())
+            .fold(0.0, f64::max);
+        let tolerance = (span * span * 1e-12).max(1e-16);
+        if !loop_edges(outline).all(|(a, b)| {
+            outline
+                .iter()
+                .filter(|&&p| p != a && p != b)
+                .all(|&p| (b - a).cross(p - a).z > tolerance)
+        }) {
+            return Err("Unsupported Bevel outline with flat, concave or crossing edges".into());
+        }
     }
-    let original: Vec<_> = outline
-        .iter()
-        .map(|p| [p.x - origin.x, p.y - origin.y])
-        .collect();
-    let count = outline.len();
+    let layout = classify_profiles(&outlines)?;
+    let mut rings = Vec::with_capacity(settings.levels.len());
+    for &(height, offset) in &settings.levels {
+        let mut level = Vec::with_capacity(outlines.len());
+        for (outline, &hole) in outlines.iter().zip(&layout.is_hole) {
+            let anchor = outline[0];
+            let points: Vec<_> = outline
+                .iter()
+                .map(|p| [p.x - anchor.x, p.y - anchor.y])
+                .collect();
+            let signed_offset = if hole { -offset } else { offset };
+            let expanded = offset_convex_ring(&points, signed_offset)?;
+            level.push(
+                expanded
+                    .into_iter()
+                    .map(|[x, y]| Vec3::new(x + anchor.x, y + anchor.y, height + anchor.z))
+                    .collect(),
+            );
+        }
+        // Convex outlines are nested monotonically under a uniform signed
+        // offset. Siblings move in the same direction and immediate
+        // parent/child boundaries move in opposite directions. An interval
+        // is therefore safe when its endpoint levels have the same nesting.
+        if outlines.len() > 1 && classify_profiles(&level)?.parents != layout.parents {
+            return Err("Bevel changes its outline nesting".into());
+        }
+        rings.push(level);
+    }
     let height = settings.levels.last().unwrap().0;
-    let mut mesh = mesh_for_profiles(
-        vec![outline],
+    build_profile_mesh(
+        outlines,
+        layout,
         &Extrude {
             amount: height,
             segments: settings.levels.len() - 1,
@@ -1007,17 +1106,8 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
             },
             uv: settings.uv,
         },
-    )?;
-    for (ring, &(height, offset)) in settings.levels.iter().enumerate() {
-        let positions = offset_convex_ring(&original, offset)?;
-        for (vertex, [x, y]) in mesh.verts[ring * count..(ring + 1) * count]
-            .iter_mut()
-            .zip(positions)
-        {
-            *vertex = Vec3::new(x + origin.x, y + origin.y, height + origin.z);
-        }
-    }
-    Ok(mesh)
+        Some(rings),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2055,6 +2145,40 @@ mod tests {
         let input = Vec3::new(-2.0, 3.0, 1.25);
         let restored = transform.inverse().unwrap().apply(transform.apply(input));
         assert!((restored - input).len() < 1e-12);
+    }
+
+    #[test]
+    fn bevel_preserves_a_hole_in_each_cap_and_rejects_touching_rings() {
+        let square = |half: f64| {
+            [(-half, -half), (half, -half), (half, half), (-half, half)]
+                .map(|(x, y)| Vec3::new(x, y, 0.0))
+                .to_vec()
+        };
+        let outlines = vec![square(2.0), square(5.0)];
+        let mut settings = Bevel {
+            levels: vec![(0.0, 0.0), (2.0, 1.0)],
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        };
+        let mesh = mesh_for_bevel(outlines.clone(), &settings).unwrap();
+        let mut uses = std::collections::HashMap::new();
+        let mut cap_areas = [0.0; 2];
+        for face in &mesh.faces {
+            assert_eq!(face.uvs.len(), face.verts.len());
+            for (&a, &b) in face.verts.iter().zip(face.verts.iter().cycle().skip(1)) {
+                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+            if let [a, b, c] = face.verts.as_slice() {
+                let [a, b, c] = [mesh.verts[*a], mesh.verts[*b], mesh.verts[*c]];
+                let area = (b - a).cross(c - a).z / 2.0;
+                cap_areas[usize::from(a.z > 0.0)] += area;
+            }
+        }
+        assert_eq!(cap_areas, [-84.0, 140.0]);
+        assert!(uses.values().all(|&count| count == 2));
+        settings.levels[1].1 = -1.5;
+        assert!(mesh_for_bevel(outlines, &settings).is_err());
     }
 
     #[test]

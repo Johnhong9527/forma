@@ -48,11 +48,13 @@ record above a single-segment capped Circle Extrude when the entire end
 ring is shifted along the extrusion axis. Other vertex edits and topology
 changes in this modifier are unsupported.
 
-Legacy Bevel supports straight, single-segment levels with morph caps on a
-single strictly convex planar profile. It uses the saved cumulative outline
-offsets and level heights. Holes, curvature, height reversals, smoothing and
-intersection correction produce unsupported-variant warnings. The generated
-UVs are suitable for basic previews. See the
+Legacy Bevel supports straight, single-segment levels with morph caps on
+coplanar convex outlines, including holes. It uses the saved cumulative
+outline offsets and level heights, shrinks holes when material expands,
+and triangulates each cap separately. Offsets that collapse or touch other
+outlines are rejected. Curvature, concave outlines, zero-height offsets,
+height reversals, smoothing and intersection correction are unsupported.
+The generated UVs are suitable for basic previews. See the
 [Autodesk Bevel modifier reference](https://help.autodesk.com/cloudhelp/2023/ENU/3DSMax-Modifiers/files/GUID-B6EE1235-A845-4092-8488-ECC2513A12BC.htm)
 for the level behavior.
 

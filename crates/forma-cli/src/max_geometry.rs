@@ -1168,6 +1168,160 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
     )
 }
 
+fn modifier_context(data: &[u8]) -> Result<Transform, String> {
+    if data.len() != 52 {
+        return Err("Invalid MAX modifier context matrix".into());
+    }
+    // Serialized Matrix3 rows act on row vectors. Transform uses columns.
+    let m = floats(&data[..48])?;
+    Ok(Transform {
+        linear: [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]],
+        translation: point(&m[9..])?,
+    })
+}
+
+fn bend_z(x: f64, z: f64, r: f64) -> (f64, f64) {
+    if r == 0.0 {
+        return (x, z);
+    }
+
+    let theta = z / r;
+    let (sin_half, cos_half) = (0.5 * theta).sin_cos();
+    let one_minus_cos = 2.0 * sin_half * sin_half;
+
+    let x_new = x + (r - x) * one_minus_cos;
+    let z_new = (r - x) * (2.0 * sin_half * cos_half);
+
+    (x_new, z_new)
+}
+
+fn bend_parameters(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<[Option<u32>; 6], String> {
+    match scene.guid(record) {
+        Some(8) => inline_parameters::<6>(record),
+        Some(0x82) => {
+            let mut slots = [None; 6];
+            for field in fields(record)?
+                .into_iter()
+                .filter(|field| field.id == 0x000a)
+            {
+                let [id, 0, _, _, _, _, ..] = field.payload else {
+                    return Err("Unsupported MAX Bend parameter entry".into());
+                };
+                let index = usize::from(*id);
+                if index >= slots.len() {
+                    continue;
+                }
+                // Static float and int/bool types, with an inline four-byte value.
+                if field.payload.len() != 15 {
+                    return Err("Unsupported or animated MAX Bend parameter size".into());
+                }
+                let expected = match index {
+                    2 => [1, 0, 0, 0, 0x20, 0, 0x82, 0, field.payload[10]],
+                    3 => [4, 0, 0, 0, 0x20, 0, 0x82, 0, field.payload[10]],
+                    _ => [0, 0, 0, 0, 0x21, 0, 0x92, 0, field.payload[10]],
+                };
+                if field.payload[2..11] != expected
+                    || !matches!(field.payload[10], 0x40 | 0xc0)
+                    || slots[index].is_some()
+                {
+                    return Err("Unsupported or animated MAX Bend parameter".into());
+                }
+                slots[index] = word(&field.payload[11..]);
+            }
+            Ok(slots)
+        }
+        _ => Err("Unsupported MAX Bend parameter block".into()),
+    }
+}
+
+fn apply_bend(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+) -> Result<(), String> {
+    let refs = references(&fields(modifier)?)?;
+    let [gizmo, center, params] = refs.as_slice() else {
+        return Err("Missing MAX Bend references".into());
+    };
+    let slots = bend_parameters(scene, scene.get(*params)?)?;
+    let number = |slot: usize| {
+        slots[slot]
+            .map(f32::from_bits)
+            .filter(|value| value.is_finite())
+            .map(f64::from)
+            .ok_or("Missing or animated MAX Bend angle")
+    };
+    let angle = number(0)?.to_radians();
+    if angle.abs() < 1e-6 {
+        return Ok(());
+    }
+    if slots[3] != Some(0) {
+        return Err("MAX Bend limits are not supported".into());
+    }
+    let direction = number(1)?.to_radians();
+    let axis = slots[2]
+        .filter(|&axis| axis < 3)
+        .ok_or("Unknown MAX Bend axis")? as usize;
+
+    // User-transformed Bend gizmos need a separately validated SimpleMod
+    // composition. The sampled files use the saved context matrix instead.
+    let placement = prs_transform(scene, *gizmo)?;
+    let center = point(&control_values(
+        scene,
+        *center,
+        &[0x2008, 0x442312],
+        &[0x2503],
+    )?)?;
+    if placement.linear != Transform::IDENTITY.linear
+        || placement.translation != Vec3::ZERO
+        || center != Vec3::ZERO
+    {
+        return Err("Unsupported non-default MAX Bend gizmo or center".into());
+    }
+    let app = fields(application)?;
+    if value(&app, 0x2512).is_some() {
+        return Err("Unsupported MAX Bend modifier-local data".into());
+    }
+    let context = modifier_context(value(&app, 0x2510).ok_or("Missing MAX Bend context")?)?;
+    let bounds = floats(value(&app, 0x2511).ok_or("Missing MAX Bend bounds")?)?;
+    let [x0, y0, z0, x1, y1, z1] = bounds.as_slice() else {
+        return Err("Invalid MAX Bend bounds".into());
+    };
+    let span = [x1 - x0, y1 - y0, z1 - z0][axis];
+    if span <= 1e-9 {
+        return Err("Empty MAX Bend bounds".into());
+    }
+    let align = Transform {
+        linear: match axis {
+            0 => [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            1 => [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            _ => Transform::IDENTITY.linear,
+        },
+        ..Transform::IDENTITY
+    };
+    let (sin, cos) = direction.sin_cos();
+    let orient = Transform {
+        linear: [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]],
+        ..Transform::IDENTITY
+    };
+    let to_bend = orient.compose(align).compose(context);
+    let to_object = to_bend.inverse()?;
+    let radius = span / angle;
+    for vertex in &mut mesh.verts {
+        let p = to_bend.apply(*vertex);
+        let (x, z) = bend_z(p.x, p.z, radius);
+        *vertex = to_object.apply(Vec3::new(x, p.y, z));
+        if ![vertex.x, vertex.y, vertex.z]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err("MAX Bend produced a non-finite point".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Projection {
     Planar,
@@ -1248,25 +1402,10 @@ impl UvwMap {
                 dimension
             }
         });
-        let context = match value(&fields(application)?, 0x2510) {
-            None => Transform::IDENTITY,
-            Some(data) => {
-                // Matrix3 serializes rows followed by translation and a state word.
-                if data.len() != 52 {
-                    return Err("Invalid UVW Map context matrix".into());
-                }
-                let matrix = &data[..48];
-                let matrix = floats(matrix)?;
-                Transform {
-                    linear: [
-                        [matrix[0], matrix[3], matrix[6]],
-                        [matrix[1], matrix[4], matrix[7]],
-                        [matrix[2], matrix[5], matrix[8]],
-                    ],
-                    translation: point(&matrix[9..])?,
-                }
-            }
-        };
+        let context = value(&fields(application)?, 0x2510)
+            .map(modifier_context)
+            .transpose()?
+            .unwrap_or(Transform::IDENTITY);
         let gizmo = if *gizmo == u32::MAX {
             Transform::IDENTITY
         } else {
@@ -1877,25 +2016,33 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         };
         (mesh, upper)
     };
-    for entry in upper {
-        let modifier = scene.get(entry.reference)?;
-        if scene.guid(modifier) != Some(0xf72b1) {
-            return Err(format!(
-                "Unsupported modifier {}",
-                scene.class_name(modifier)
-            ));
-        }
-    }
     for entry in upper.iter().rev() {
         let modifier = scene.get(entry.reference)?;
-        let result = entry
-            .application
-            .as_ref()
-            .ok_or_else(|| "missing matching modifier context".to_string())
-            .and_then(|application| UvwMap::read(scene, modifier, application))
-            .and_then(|mapping| mapping.apply(&mut mesh));
-        if let Err(error) = result {
-            eprintln!("WARNING: {name}: UVW Map skipped: {error}");
+        match scene.guid(modifier) {
+            Some(0x10) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX Bend modifier context")?;
+                apply_bend(scene, modifier, application, &mut mesh)?;
+            }
+            Some(0xf72b1) => {
+                let result = entry
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| "missing matching modifier context".to_string())
+                    .and_then(|application| UvwMap::read(scene, modifier, application))
+                    .and_then(|mapping| mapping.apply(&mut mesh));
+                if let Err(error) = result {
+                    eprintln!("WARNING: {name}: UVW Map skipped: {error}");
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported modifier {}",
+                    scene.class_name(modifier)
+                ))
+            }
         }
     }
     let [a, b, c] = placement.linear;
@@ -2033,6 +2180,18 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bend_deforms_a_quarter_turn_and_preserves_the_zero_radius_identity() {
+        let z = std::f64::consts::FRAC_PI_2 * 10.0;
+        let (x, raised) = bend_z(2.0, z, 10.0);
+        assert!((x - 10.0).abs() < 1e-12);
+        assert!((raised - 8.0).abs() < 1e-12);
+        let (x, raised) = bend_z(2.0, z, -10.0);
+        assert!((x + 10.0).abs() < 1e-12);
+        assert!((raised - 12.0).abs() < 1e-12);
+        assert_eq!(bend_z(2.0, z, 0.0), (2.0, z));
+    }
 
     #[test]
     fn spline_sampling_keeps_true_backtracking_but_skips_straight_crossed_handles() {

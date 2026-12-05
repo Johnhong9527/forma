@@ -62,6 +62,14 @@ The generated UVs are suitable for basic previews. See the
 [Autodesk Bevel modifier reference](https://help.autodesk.com/cloudhelp/2023/ENU/3DSMax-Modifiers/files/GUID-B6EE1235-A845-4092-8488-ECC2513A12BC.htm)
 for the level behavior.
 
+Bend supports observed static ParamBlock and ParamBlock2 layouts with a
+saved modifier context and bounding box, the default gizmo and center, and
+no limit or modifier-local data. It deforms existing vertices in stack
+order. It does not add subdivisions. This covers the checked samples; custom
+gizmos and region-limited deformation are unsupported. See the
+[Autodesk Bend modifier reference](https://help.autodesk.com/cloudhelp/2019/ENU/3DSMax-MAXScript/files/GUID-8368DDA3-2234-4355-9162-9FBB6A51E07E.htm)
+for the modifier axes.
+
 Nested derived-object records are read as one modifier stack, preserving
 the saved order and each wrapper's local contexts. Missing contexts in one
 wrapper do not change the associations in another.

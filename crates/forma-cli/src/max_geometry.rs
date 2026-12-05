@@ -508,6 +508,10 @@ fn sampled(knots: &[Knot]) -> Vec<Vec3> {
 }
 
 fn sample_spline(knots: &[Knot], closed: bool) -> Vec<Vec3> {
+    sample_spline_steps(knots, closed, 12)
+}
+
+fn sample_spline_steps(knots: &[Knot], closed: bool, subdivisions: u32) -> Vec<Vec3> {
     let mut contour = Vec::new();
     for index in 0..knots.len() - usize::from(!closed) {
         let a = knots[index];
@@ -518,8 +522,8 @@ fn sample_spline(knots: &[Knot], closed: bool) -> Vec<Vec3> {
         if a.linear || monotone_collinear_segment(delta, right, left) {
             contour.push(a.point);
         } else {
-            for step in 0..12 {
-                let t = f64::from(step) / 12.0;
+            for step in 0..subdivisions {
+                let t = f64::from(step) / f64::from(subdivisions);
                 let s = 1.0 - t;
                 contour.push(
                     a.point * (s * s * s)
@@ -2060,6 +2064,275 @@ fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     Ok(mesh)
 }
 
+const EDIT_MESH: u64 = 0x50;
+
+fn edit_mesh_delta<'a>(application: &Chunk<'a>) -> Result<Vec<Chunk<'a>>, String> {
+    let app = fields(application)?;
+    let local = chunks(value(&app, 0x2512).ok_or("Missing Edit Mesh local data")?)?;
+    if local
+        .iter()
+        .any(|field| !matches!(field.id, 0x2740 | 0x4000))
+        || local.iter().filter(|field| field.id == 0x4000).count() != 1
+    {
+        return Err("Unsupported Edit Mesh local operations".into());
+    }
+    chunks(value(&local, 0x4000).ok_or("Missing Edit Mesh delta")?)
+}
+
+fn edit_mesh_bitfield<'a>(record: &Chunk<'a>) -> Result<(usize, &'a [u8]), String> {
+    let parts = fields(record)?;
+    let [bits] = parts.as_slice() else {
+        return Err("Invalid Edit Mesh bitfield record".into());
+    };
+    if bits.id != 0x2700 || bits.is_container {
+        return Err("Missing Edit Mesh bitfield".into());
+    }
+    let len = word(bits.payload).ok_or("Missing Edit Mesh bit count")? as usize;
+    let data = &bits.payload[4..];
+    if data.len() != len.div_ceil(8) && data.len() != len.div_ceil(32) * 4 {
+        return Err("Invalid Edit Mesh bitfield length".into());
+    }
+    Ok((len, data))
+}
+
+fn edit_mesh_deleted<'a>(record: Option<&Chunk<'a>>, count: usize) -> Result<&'a [u8], String> {
+    let Some(record) = record else {
+        return Ok(&[]);
+    };
+    let (len, bits) = edit_mesh_bitfield(record)?;
+    if len != count {
+        return Err("Edit Mesh deletion mask does not match input topology".into());
+    }
+    Ok(bits)
+}
+
+fn bit_is_set(bits: &[u8], index: usize) -> bool {
+    bits.get(index / 8)
+        .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+}
+
+fn apply_edit_mesh(
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+    stored_vertex_order: bool,
+    stored_triangle_order: bool,
+    extrusion_ring_width: Option<usize>,
+) -> Result<(), String> {
+    let delta = edit_mesh_delta(application)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut channels = std::collections::BTreeSet::new();
+    let count = |chunk: &Chunk<'_>| match chunk.payload {
+        [a, b, c, d] if !chunk.is_container => Some(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
+        _ => None,
+    };
+    let [first, second, ..] = delta.as_slice() else {
+        return Err("Missing Edit Mesh input counts".into());
+    };
+    let nverts = count(first)
+        .filter(|_| first.id == 0x0100)
+        .ok_or("Invalid Edit Mesh input vertex count")?;
+    let nfaces = count(second)
+        .filter(|_| second.id == 0x0110)
+        .ok_or("Invalid Edit Mesh input face count")?;
+    let mut entries = delta.iter();
+    while let Some(chunk) = entries.next() {
+        if chunk.id != 0x0320 && !seen.insert(chunk.id) {
+            return Err("Duplicate Edit Mesh delta record".into());
+        }
+        match chunk.id {
+            0x0100 | 0x0110 | 0x0140 | 0x0170 | 0x0270 => {}
+            0x0300 if count(chunk).is_some_and(|n| n <= 100) => {}
+            0x0320 => {
+                let channel = count(chunk)
+                    .filter(|&n| n < 100)
+                    .ok_or("Unsupported Edit Mesh UV channel index")?;
+                if !channels.insert(channel) {
+                    return Err("Duplicate Edit Mesh UV channel".into());
+                }
+                let map_verts = entries.next().filter(|field| field.id == 0x0324);
+                let map_faces = entries.next().filter(|field| field.id == 0x0328);
+                if map_verts.and_then(count).is_none() || map_faces.and_then(count) != Some(nfaces)
+                {
+                    return Err("Invalid Edit Mesh map input counts".into());
+                }
+            }
+            0x0400 | 0x0410 | 0x0420 => {
+                edit_mesh_bitfield(chunk)?;
+            }
+            id => return Err(format!("Unsupported Edit Mesh delta record {id:#x}")),
+        }
+    }
+
+    let moves = value(&delta, 0x0140)
+        .map(|data| counted_rows(data, 16))
+        .transpose()?
+        .unwrap_or_default();
+    let deleted_vertices =
+        edit_mesh_deleted(delta.iter().find(|field| field.id == 0x0170), nverts)?;
+    let deleted_faces = edit_mesh_deleted(delta.iter().find(|field| field.id == 0x0270), nfaces)?;
+    let matches_topology = nverts == mesh.verts.len()
+        && nfaces
+            == mesh
+                .faces
+                .iter()
+                .map(|face| face.verts.len().saturating_sub(2))
+                .sum::<usize>();
+    let deleting = (!deleted_faces.is_empty() && (0..nfaces).any(|i| bit_is_set(deleted_faces, i)))
+        || (!deleted_vertices.is_empty() && (0..nverts).any(|i| bit_is_set(deleted_vertices, i)));
+    let can_translate =
+        !stored_vertex_order && !deleting && nverts != 0 && moves.len() / 16 == nverts;
+    if !matches_topology && !can_translate {
+        return Err("Edit Mesh delta does not match input topology".into());
+    }
+    let keep_face = |index: usize, vertices: &[usize]| {
+        !bit_is_set(deleted_faces, index)
+            && vertices.iter().all(|&v| !bit_is_set(deleted_vertices, v))
+    };
+    if deleting {
+        if !stored_triangle_order || mesh.faces.len() != nfaces {
+            return Err("Edit Mesh deletions require stored triangle order".into());
+        }
+        if !mesh
+            .faces
+            .iter()
+            .enumerate()
+            .any(|(index, face)| keep_face(index, &face.verts))
+        {
+            return Err("Edit Mesh removes every triangle".into());
+        }
+    }
+    let mut offsets = Vec::with_capacity(moves.len() / 16);
+    let mut vertices_seen = vec![false; nverts];
+    for row in moves.chunks_exact(16) {
+        let index = word(row).ok_or("Missing Edit Mesh vertex index")? as usize;
+        let first_move = vertices_seen
+            .get_mut(index)
+            .ok_or("Edit Mesh vertex index out of range")?;
+        if std::mem::replace(first_move, true) {
+            return Err("Duplicate Edit Mesh vertex index".into());
+        }
+        offsets.push((index, mesh_point(&row[4..])?));
+    }
+
+    if stored_vertex_order {
+        for (index, offset) in offsets {
+            mesh.verts[index] = mesh.verts[index] + offset;
+        }
+    } else if let Some(width) = extrusion_ring_width {
+        if deleting || nverts != 2 * width || offsets.len() != nverts || !matches_topology {
+            return Err("Edit Mesh does not move two complete extrusion rings".into());
+        }
+        let mut translations = [Vec3::ZERO; 2];
+        for &(index, offset) in &offsets {
+            translations[index / width] = translations[index / width] + offset;
+        }
+        for shift in &mut translations {
+            *shift = *shift / width as f64;
+        }
+        if offsets
+            .iter()
+            .any(|&(index, p)| (p - translations[index / width]).len_sq() > 1e-6)
+        {
+            return Err("Edit Mesh uses selective offsets within an extrusion ring".into());
+        }
+        for (ring, offset) in mesh.verts.chunks_exact_mut(width).zip(translations) {
+            for vertex in ring {
+                *vertex = *vertex + offset;
+            }
+        }
+    } else if !offsets.is_empty() {
+        // A complete translation commutes with tessellation. Validate every
+        // stored index and allow only float32 rounding differences; the
+        // reconstructed mesh may sample the same curve at different steps.
+        let offset = offsets.iter().fold(Vec3::ZERO, |sum, &(_, p)| sum + p) / offsets.len() as f64;
+        if !can_translate || offsets.iter().any(|&(_, p)| (p - offset).len_sq() > 1e-6) {
+            return Err("Edit Mesh requires stored vertex order for selective moves".into());
+        }
+        for vertex in &mut mesh.verts {
+            *vertex = *vertex + offset;
+        }
+    }
+
+    if deleting {
+        let mut index = 0;
+        mesh.faces.retain(|face| {
+            let keep = keep_face(index, &face.verts);
+            index += 1;
+            keep
+        });
+        let mut remap = vec![0; nverts];
+        let mut old = 0;
+        let mut kept = 0;
+        mesh.verts.retain(|_| {
+            let keep = !bit_is_set(deleted_vertices, old);
+            remap[old] = kept;
+            old += 1;
+            kept += usize::from(keep);
+            keep
+        });
+        for face in &mut mesh.faces {
+            for index in &mut face.verts {
+                *index = remap[*index];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edit_mesh_extrusion_outline(
+    base: &Chunk<'_>,
+    application: Option<&Chunk<'_>>,
+    settings: &Extrude,
+) -> Result<Vec<Vec3>, String> {
+    let application = application.ok_or("Missing Edit Mesh extrusion context")?;
+    if settings.segments != 1 || settings.amount <= 0.0 || !settings.cap_start || !settings.cap_end
+    {
+        return Err("Unsupported indexed Edit Mesh extrusion settings".into());
+    }
+    let base = fields(base)?;
+    let payload = value(&base, 0x1010).ok_or("Missing saved BezierShape")?;
+    let shape = chunks(payload)?;
+    let steps = value(&shape, 0x1050)
+        .and_then(word)
+        .filter(|&n| n <= 100)
+        .ok_or("Missing manual MAX spline steps")?;
+    if value(&shape, 0x1060).and_then(word) != Some(1)
+        || value(&shape, 0x1070).and_then(word) != Some(1)
+    {
+        return Err("Unsupported indexed Edit Mesh spline interpolation".into());
+    }
+    let shapes = spline_contours(payload)?;
+    let [outline] = shapes.as_slice() else {
+        return Err("Indexed Edit Mesh extrusion requires a single spline".into());
+    };
+    if !outline.closed
+        || outline.knots.iter().any(|k| k.linear)
+        || outline.knots.iter().any(|k| {
+            [k.point, k.incoming, k.outgoing]
+                .iter()
+                .any(|v| (v.z - outline.knots[0].point.z).abs() > 1e-6)
+        })
+    {
+        return Err("Indexed Edit Mesh extrusion requires a planar closed Bézier spline".into());
+    }
+    let points = sample_spline_steps(&outline.knots, true, steps + 1);
+    let layout = classify_profiles(std::slice::from_ref(&points))?;
+    if points.len() != outline.knots.len() * (steps + 1) as usize || layout.areas[0] <= 0.0 {
+        return Err("Unsupported indexed Edit Mesh spline order".into());
+    }
+    // The Extrude mesh lays out the start ring followed by the end ring.
+    // Only trust the order when manual tessellation reproduces both saved
+    // input counts and no indexed triangle edits are required.
+    let delta = edit_mesh_delta(application)?;
+    if value(&delta, 0x0100).and_then(word) != Some((2 * points.len()) as u32)
+        || value(&delta, 0x0110).and_then(word) != Some((4 * points.len() - 4) as u32)
+        || delta.iter().any(|part| matches!(part.id, 0x0170 | 0x0270))
+    {
+        return Err("Indexed Edit Mesh extrusion counts do not match the saved spline".into());
+    }
+    Ok(points)
+}
+
 fn circle_end_edit(
     scene: &Scene<'_>,
     base: &Chunk<'_>,
@@ -2086,14 +2359,7 @@ fn circle_end_edit(
     if context.len() != 52 || floats(&context[..36])? != Transform::IDENTITY.linear.concat() {
         return Err("Unsupported Edit Mesh context axes".into());
     }
-    let local = chunks(value(&app, 0x2512).ok_or("Missing Edit Mesh local data")?)?;
-    if local
-        .iter()
-        .any(|field| !matches!(field.id, 0x2740 | 0x4000))
-    {
-        return Err("Unsupported Edit Mesh local operations".into());
-    }
-    let delta = chunks(value(&local, 0x4000).ok_or("Unsupported Edit Mesh delta layout")?)?;
+    let delta = edit_mesh_delta(application)?;
     let shift = circle_end_shift(&delta, samples)?;
     if (settings.amount + shift).signum() != settings.amount.signum()
         || (settings.amount + shift).abs() <= 1e-8
@@ -3011,6 +3277,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
 
     let (base, stack) = modifier_stack(scene, object)?;
     let stack = stack.as_slice();
+    let mut extrusion_ring_width = None;
     let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
     } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
@@ -3077,7 +3344,27 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         } else {
             match (extrude, spline) {
                 (Some(settings), Some(payload)) => {
-                    extrude_splines(spline_contours(payload)?, &settings)?
+                    let indexed = if edited.is_none() && scene.guid(base) == Some(0xa) {
+                        if let Some(entry) = upper.last().filter(|entry| {
+                            scene
+                                .get(entry.reference)
+                                .is_ok_and(|record| scene.guid(record) == Some(EDIT_MESH))
+                        }) {
+                            edit_mesh_extrusion_outline(base, entry.application.as_ref(), &settings)
+                                .ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(outline) = indexed {
+                        extrusion_ring_width = Some(outline.len());
+                        let mesh = mesh_for_profiles(vec![outline], &settings)?;
+                        mesh
+                    } else {
+                        extrude_splines(spline_contours(payload)?, &settings)?
+                    }
                 }
                 (settings, spline) => {
                     let outlines = if let Some(payload) = spline {
@@ -3121,6 +3408,24 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     _ => 4,
                 };
                 apply_ffd(scene, modifier, application, &mut mesh, size)?;
+            }
+            Some(EDIT_MESH) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX Edit Mesh modifier context")?;
+                let stored_vertices = matches!(
+                    scene.guid(base),
+                    Some(0xe44f10b3 | 0x192f60981bf8338d | 0x5d21369a)
+                );
+                let stored_triangles = scene.guid(base) == Some(0xe44f10b3);
+                apply_edit_mesh(
+                    application,
+                    &mut mesh,
+                    stored_vertices,
+                    stored_triangles,
+                    extrusion_ring_width,
+                )?;
             }
             Some(EDIT_POLY) => {
                 let application = entry
@@ -3442,6 +3747,79 @@ mod tests {
             Vec3::ZERO,
             Vec3::ZERO
         ));
+    }
+
+    #[test]
+    fn edit_mesh_replays_moves_and_deletions_without_shifting_kept_corner_uvs() {
+        fn chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+            let mut out = id.to_le_bytes().to_vec();
+            let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+            out.extend(size.to_le_bytes());
+            out.extend(data);
+            out
+        }
+        let move_to = |index: u32, by: [f32; 3]| {
+            let mut row = index.to_le_bytes().to_vec();
+            row.extend(by.into_iter().flat_map(f32::to_le_bytes));
+            row
+        };
+        let mut moves = 2_u32.to_le_bytes().to_vec();
+        moves.extend(move_to(0, [7.0, 0.0, 0.0]));
+        moves.extend(move_to(3, [0.0, 0.0, 2.0]));
+        let bitfield = |tag, count: u32, mask| {
+            let bytes = [count.to_le_bytes(), [mask, 0, 0, 0]].concat();
+            chunk(tag, &chunk(0x2700, &bytes, false), true)
+        };
+        let mut mesh = PolyMesh::new();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0)] {
+            mesh.add_vert(Vec3::new(x, y, 0.0));
+        }
+        mesh.add_face(vec![1, 2, 3], 0, None);
+        let kept = mesh.add_face(vec![1, 3, 4], 0, None);
+        mesh.add_face(vec![0, 1, 4], 0, None);
+        let uv = vec![[0.2, 0.5], [0.9, 0.4], [0.5, 1.0]];
+        mesh.faces[kept].uvs = uv.clone();
+        let replay = |mesh: &mut PolyMesh, moved: &[u8], faces: u8, stored: bool| {
+            let delta = [
+                chunk(0x0100, &5_u32.to_le_bytes(), false),
+                chunk(0x0110, &3_u32.to_le_bytes(), false),
+                chunk(0x0140, moved, false),
+                bitfield(0x0170, 5, 1),
+                bitfield(0x0270, 3, faces),
+                chunk(0x0300, &2_u32.to_le_bytes(), false),
+                chunk(0x0320, &1_u32.to_le_bytes(), false),
+                chunk(0x0324, &9_u32.to_le_bytes(), false),
+                chunk(0x0328, &3_u32.to_le_bytes(), false),
+                bitfield(0x0400, 4, 0),
+            ]
+            .concat();
+            let data = chunk(0x2512, &chunk(0x4000, &delta, true), true);
+            apply_edit_mesh(
+                &Chunk {
+                    id: 0x2500,
+                    payload: &data,
+                    is_container: true,
+                },
+                mesh,
+                stored,
+                stored,
+                None,
+            )
+        };
+        let mut wrong = mesh.clone();
+        assert!(replay(&mut wrong, &moves, 1, false).is_err());
+        assert!(replay(&mut wrong, &moves, 7, true).is_err());
+        let mut duplicate = moves.clone();
+        duplicate[20..24].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(replay(&mut wrong, &duplicate, 1, true).is_err());
+        assert_eq!(wrong.verts, mesh.verts);
+        assert_eq!(wrong.faces.len(), 3);
+        replay(&mut mesh, &moves, 1, true).unwrap();
+        assert_eq!(mesh.verts.len(), 4);
+        assert_eq!(mesh.verts[2], Vec3::new(2.0, 1.0, 2.0));
+        assert_eq!(mesh.faces.len(), 1);
+        assert_eq!(mesh.faces[0].verts.as_slice(), &[0, 2, 3]);
+        assert_eq!(mesh.faces[0].uvs, uv);
     }
 
     #[test]

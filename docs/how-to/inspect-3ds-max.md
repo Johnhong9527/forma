@@ -51,6 +51,19 @@ record above a single-segment capped Circle Extrude when the entire end
 ring is shifted along the extrusion axis. Other vertex edits and topology
 changes in this modifier are unsupported.
 
+Edit Mesh previews can replay recorded vertex offsets and vertex or
+triangle deletions on supported meshes. For indexed edits the recorded input
+counts must match the evaluated geometry. Indexed offsets require saved vertex order
+and deletions require saved triangle order. A complete uniform translation
+can apply to a differently tessellated preview when the delta moves every
+saved input vertex exactly once. For the observed capped single-segment
+BezierShape extrusion, saved interpolation steps and input counts identify
+the two rings. The preview translates each complete ring independently,
+after checking that all offsets within that ring agree. Kept triangle
+corners retain their UVs. Edits that create or remap topology or modify
+texture channels remain unsupported.
+See [Autodesk's MeshDelta reference](https://help.autodesk.com/cloudhelp/2025/ENU/MAXDEV-CPP-API-REF/class_mesh_delta.html).
+
 For Edit Poly, the converter replays the observed committed static transform
 records in order. Non-uniform offsets require a mesh with saved polygon
 vertex order. The context must leave the displacement vectors unchanged,

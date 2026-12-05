@@ -3029,6 +3029,200 @@ fn sweep_planar_bar(section: Vec<Vec3>, path: &[Vec3]) -> Result<PolyMesh, Strin
     Ok(mesh)
 }
 
+const LATHE: u64 = 0xb0;
+
+fn lathe_profiles(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    outlines: Vec<(Vec<Vec3>, bool)>,
+) -> Result<PolyMesh, String> {
+    let refs = references(&fields(modifier)?)?;
+    let [axis, params] = refs.as_slice() else {
+        return Err("Missing MAX Lathe axis or parameters".into());
+    };
+    let params = scene.get(*params)?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported MAX Lathe parameter block".into());
+    }
+    let params = inline_parameters::<12>(params)?;
+    if params[0].map(f32::from_bits) != Some(360.0) || params[6] != Some(1) {
+        return Err("Unsupported partial or non-mesh MAX Lathe output".into());
+    }
+    let steps = params[1]
+        .filter(|&n| (3..=512).contains(&n))
+        .ok_or("Invalid MAX Lathe segments")? as usize;
+    let flag = |i: usize| match params[i] {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err("Invalid MAX Lathe boolean setting"),
+    };
+    let uv = flag(7)?;
+    let flip = flag(8)?;
+    let context = fields(application)?;
+    if value(&context, 0x2512).is_some_and(|data| !data.is_empty()) {
+        return Err("Unsupported MAX Lathe modifier-local data".into());
+    }
+    let context = modifier_context(value(&context, 0x2510).ok_or("Missing MAX Lathe context")?)?;
+    // The saved PRS maps the local Z axis to the rotation axis in
+    // modifier space. The default gizmo maps local Z onto object Y.
+    let axis = prs_transform(scene, *axis)?;
+    let to_object = context.inverse()?.compose(axis);
+    let to_axis = to_object.inverse()?;
+    let mut mesh = PolyMesh::new();
+    for (outline, closed) in outlines {
+        let profile: Vec<_> = outline.into_iter().map(|p| to_axis.apply(p)).collect();
+        add_lathe_profile(&mut mesh, &profile, closed, steps, uv, flip)?;
+    }
+    for point in &mut mesh.verts {
+        *point = to_object.apply(*point);
+    }
+    if mesh.faces.is_empty() {
+        return Err("MAX Lathe has no nondegenerate faces".into());
+    }
+    Ok(mesh)
+}
+
+fn add_lathe_profile(
+    mesh: &mut PolyMesh,
+    profile: &[Vec3],
+    closed: bool,
+    steps: usize,
+    uv: bool,
+    flip: bool,
+) -> Result<(), String> {
+    if !(2 + usize::from(closed)..=1024).contains(&profile.len())
+        || mesh.verts.len() + profile.len() * steps > 500_000
+    {
+        return Err("MAX Lathe profile exceeds the mesh budget or has too few points".into());
+    }
+    let radial = |p: Vec3| Vec3::new(p.x, p.y, 0.0);
+    let radius = profile
+        .iter()
+        .copied()
+        .map(radial)
+        .max_by(|a, b| a.len_sq().total_cmp(&b.len_sq()))
+        .unwrap_or(Vec3::ZERO);
+    let eps = (radius.len() * 1e-6).max(1e-7);
+    if radius.len() <= eps {
+        return Err("MAX Lathe profile lies on the rotation axis".into());
+    }
+    let radial_axis = radius.normalized();
+    let mut points = Vec::with_capacity(profile.len());
+    let mut directions = Vec::with_capacity(profile.len());
+    for &p in profile {
+        let direction = radial(p);
+        let length = direction.len();
+        if direction.dot(radial_axis) < -eps {
+            return Err("MAX Lathe profile crosses its rotation axis".into());
+        }
+        let on_axis = length <= eps;
+        points.push(Vec3::new(if on_axis { 0.0 } else { length }, p.z, 0.0));
+        directions.push(if on_axis {
+            Vec3::ZERO
+        } else {
+            direction / length
+        });
+    }
+
+    let edges = points.len() - usize::from(!closed);
+    let minimum_alignment = (std::f64::consts::PI / steps as f64).cos();
+    for i in 0..edges {
+        let next = (i + 1) % points.len();
+        if points[i].x > 0.0
+            && points[next].x > 0.0
+            && directions[i].dot(directions[next]) < minimum_alignment
+        {
+            return Err("Unsupported strongly twisting MAX Lathe profile".into());
+        }
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        if (b - a).len_sq() <= 1e-16 {
+            return Err("Degenerate MAX Lathe profile edge".into());
+        }
+        for j in 0..i.saturating_sub(1) {
+            if closed && i + 1 == edges && j == 0 {
+                continue;
+            }
+            if edges_meet(a, b, points[j], points[j + 1]) {
+                return Err("Self-intersecting MAX Lathe profile".into());
+            }
+        }
+    }
+    let area = loop_edges(&points)
+        .map(|(a, b)| (a - points[0]).cross(b - points[0]).z)
+        .sum::<f64>();
+    if closed && area.abs() <= 1e-12 {
+        return Err("MAX Lathe profile has no area".into());
+    }
+    let reverse = flip ^ (closed && area < 0.0);
+    let angles: Vec<_> = (0..steps)
+        .map(|i| (std::f64::consts::TAU * i as f64 / steps as f64).sin_cos())
+        .collect();
+    let rings: Vec<Vec<usize>> = points
+        .iter()
+        .zip(directions)
+        .map(|(p, dir)| {
+            let center = Vec3::new(0.0, 0.0, p.y);
+            if p.x == 0.0 {
+                // One pole per profile station prevents zero-area strip faces.
+                vec![mesh.add_vert(center)]
+            } else {
+                let tangent = Vec3::new(-dir.y, dir.x, 0.0);
+                angles
+                    .iter()
+                    .map(|&(sin, cos)| mesh.add_vert(center + (dir * cos + tangent * sin) * p.x))
+                    .collect()
+            }
+        })
+        .collect();
+    let mut distances = vec![0.0];
+    for (a, b) in loop_edges(&points).take(edges) {
+        distances.push(distances[distances.len() - 1] + (b - a).len());
+    }
+    let length = distances[edges];
+    for i in 0..edges {
+        let a = &rings[i];
+        let b = &rings[(i + 1) % rings.len()];
+        if a.len() == 1 && b.len() == 1 {
+            continue;
+        }
+        let v0 = (distances[i] / length) as f32;
+        let v1 = (distances[i + 1] / length) as f32;
+        for step in 0..steps {
+            let next = (step + 1) % steps;
+            let u0 = step as f32 / steps as f32;
+            let u1 = (step + 1) as f32 / steps as f32;
+            let mut indices = vec![
+                a[step % a.len()],
+                a[next % a.len()],
+                b[next % b.len()],
+                b[step % b.len()],
+            ];
+            let mut coords = vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            if a.len() == 1 {
+                indices.remove(1);
+                coords.remove(1);
+                coords[0][0] = (u0 + u1) * 0.5;
+            }
+            if b.len() == 1 {
+                indices.pop();
+                coords.pop();
+                coords[2][0] = (u0 + u1) * 0.5;
+            }
+            if reverse {
+                indices.reverse();
+                coords.reverse();
+            }
+            let face = mesh.add_face(indices, 0, None);
+            if uv {
+                mesh.faces[face].uvs = coords;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn transport_axis(old_tangent: Vec3, tangent: Vec3, axis: Vec3) -> Option<Vec3> {
     let d = old_tangent.dot(tangent);
     let denom = 1.0 + d;
@@ -3430,9 +3624,10 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         } else {
             (modifier, upper, None)
         };
+        let application = modifier.application.as_ref();
         let modifier = scene.get(modifier.reference)?;
         let modifier_type = scene.guid(modifier);
-        if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017 | SWEEP)) {
+        if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017 | SWEEP | LATHE)) {
             return Err(format!(
                 "Unsupported base modifier {}",
                 scene.class_name(modifier)
@@ -3461,7 +3656,25 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         }
         let spline = edited
             .or_else(|| matches!(scene.guid(base), Some(0x1040 | 0x000a)).then_some(base.payload));
-        let mesh = if modifier_type == Some(SWEEP) {
+        let mesh = if modifier_type == Some(LATHE) {
+            let application = application.ok_or("Missing MAX Lathe modifier context")?;
+            let outlines = if let Some(payload) = spline {
+                spline_contours(payload)?
+                    .into_iter()
+                    .map(|profile| {
+                        (
+                            sample_spline(&profile.knots, profile.closed),
+                            profile.closed,
+                        )
+                    })
+                    .collect()
+            } else if let Some(kind @ (0x1065 | 0x1999)) = scene.guid(base) {
+                vec![(procedural_profile(scene, base, kind, samples)?, true)]
+            } else {
+                return Err("Unsupported MAX Lathe profile shape".into());
+            };
+            lathe_profiles(scene, modifier, application, outlines)?
+        } else if modifier_type == Some(SWEEP) {
             let path = spline.ok_or("Unsupported MAX Sweep path shape")?;
             sweep_bar(scene, modifier, path)?
         } else {
@@ -3741,6 +3954,38 @@ mod tests {
                 assert!((ffd_lattice_point(&points, size, p) - expected).len() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn lathe_welds_poles_and_keeps_uv_seams_in_corner_data() {
+        let profile = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 0.0),
+        ];
+        let mut mesh = PolyMesh::new();
+        add_lathe_profile(&mut mesh, &profile, false, 8, true, true).unwrap();
+        assert_eq!(mesh.verts.len(), 10);
+        assert_eq!(mesh.faces.len(), 16);
+        for face in &mesh.faces {
+            let [a, b, c] = face.verts.as_slice() else {
+                panic!("Expected pole triangle");
+            };
+            let (a, b, c) = (mesh.verts[*a], mesh.verts[*b], mesh.verts[*c]);
+            let normal = (b - a).cross(c - a);
+            let center = (a + b + c) / 3.0;
+            assert!(normal.dot(Vec3::new(center.x, center.y, 0.0)) > 0.0);
+        }
+        let seam_uvs: Vec<_> = mesh
+            .faces
+            .iter()
+            .flat_map(|f| f.verts.iter().zip(&f.uvs))
+            .filter(|&(&i, _)| i == 1)
+            .map(|(_, uv)| uv[0])
+            .collect();
+        assert!(seam_uvs.contains(&0.0) && seam_uvs.contains(&1.0));
+        let crossing = [Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0)];
+        assert!(add_lathe_profile(&mut PolyMesh::new(), &crossing, false, 8, true, false).is_err());
     }
 
     #[test]

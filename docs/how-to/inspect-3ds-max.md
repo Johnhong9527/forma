@@ -110,6 +110,14 @@ nonplanar paths, closed paths, and additional placement options remain
 unsupported. Preview tessellation and normals may differ from 3ds Max.
 See [Autodesk's Sweep modifier reference](https://help.autodesk.com/cloudhelp/2026/ENU/MAXScript-Help/files/3ds-Max-Objects-and-Interfaces/Modifier-MAXWrapper-and/Modifier-and-SpacewarpModifier/Modifiers/Mesh-Editing/GUID-9431F52D-B493-4026-B0C5-DBF5CCF91A82.html).
 
+Lathe reconstructs the observed static full-turn mesh modifier around its
+saved axis PRS and modifier context. It handles open or closed splines,
+including cached Edit Spline outlines. Axial stations use shared poles,
+and per-corner UVs preserve the seam when mapping is enabled. Profiles
+that cross the axis, self-intersect in radius/height space, or twist
+sharply are rejected. Partial turns and non-mesh outputs are unsupported.
+See [Autodesk's Lathe reference](https://help.autodesk.com/cloudhelp/2022/ENU/3DSMax-Modifiers/files/GUID-9353AF31-45CC-48BA-8B94-2CC5E050F928.htm).
+
 Loft can reconstruct a preview sweep for an open single-segment path and
 one or more closed sections. It uses the saved section references, path
 transform and cap switches. Multiple sections must have corresponding

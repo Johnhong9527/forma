@@ -901,31 +901,67 @@ fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String
             .map(f64::from)
             .ok_or("Missing or animated Bevel level")
     };
-    let mut levels = vec![(0.0, number(9)?)];
-    let direction = number(10)?.signum();
+    let mut steps = Vec::with_capacity(3);
     for (enabled, height, outline) in [(true, 10, 11), (flag(12)?, 13, 14), (flag(15)?, 16, 17)] {
-        if !enabled {
-            continue;
+        if enabled {
+            steps.push((number(height)?, number(outline)?));
         }
-        let (height, offset) = (number(height)?, number(outline)?);
+    }
+    let cap_start = flag(0)?;
+    let cap_end = flag(1)?;
+    let levels = bevel_levels(number(9)?, &steps, cap_start, cap_end)?;
+    Ok(Bevel {
+        levels,
+        cap_start,
+        cap_end,
+        uv: flag(6)?,
+    })
+}
+
+fn bevel_levels(
+    start_outline: f64,
+    steps: &[(f64, f64)],
+    cap_start: bool,
+    cap_end: bool,
+) -> Result<Vec<(f64, f64)>, String> {
+    let direction = steps
+        .iter()
+        .map(|&(height, _)| height)
+        .find(|height| *height != 0.0)
+        .ok_or("Bevel has no nonzero height")?
+        .signum();
+    let mut levels = vec![(0.0, start_outline)];
+    let mut previous_shelf = 0.0;
+    for &(height, offset) in steps {
         if height == 0.0 && offset == 0.0 {
             continue;
         }
-        if height.abs() <= 1e-8 || height.signum() != direction {
-            return Err("Unsupported Bevel zero-height offset or height reversal".into());
+        if height != 0.0 && (height.abs() <= 1e-8 || height.signum() != direction) {
+            return Err("Unsupported Bevel height reversal or near-zero rise".into());
         }
+        if height == 0.0 && previous_shelf * offset < 0.0 {
+            return Err("Unsupported overlapping Bevel shelves".into());
+        }
+        previous_shelf = if height == 0.0 { offset } else { 0.0 };
         let (z, outline) = levels.last().copied().unwrap();
         levels.push((z + height, outline + offset));
     }
-    if levels.len() < 2 {
-        return Err("Bevel has no nonzero levels".into());
+    let (cap_first, cap_last) = if direction > 0.0 {
+        (cap_start, cap_end)
+    } else {
+        (cap_end, cap_start)
+    };
+    let first = &levels[..2];
+    let last = &levels[levels.len() - 2..];
+    // A planar shelf may meet a coplanar cap at their shared boundary.
+    // At the first ring material must expand away from that cap; at the
+    // final ring the cap must shrink inside the previous outline.
+    if (cap_first && first[0].0 == first[1].0 && first[1].1 < first[0].1)
+        || (cap_last && last[0].0 == last[1].0 && last[1].1 > last[0].1)
+    {
+        return Err("Unsupported Bevel shelf overlapping a cap".into());
     }
-    Ok(Bevel {
-        levels,
-        cap_start: flag(0)?,
-        cap_end: flag(1)?,
-        uv: flag(6)?,
-    })
+    Ok(levels)
 }
 
 fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>, String> {
@@ -2145,6 +2181,40 @@ mod tests {
         let input = Vec3::new(-2.0, 3.0, 1.25);
         let restored = transform.inverse().unwrap().apply(transform.apply(input));
         assert!((restored - input).len() < 1e-12);
+    }
+
+    #[test]
+    fn bevel_keeps_an_intermediate_shelf_without_overlapping_end_caps() {
+        let levels =
+            bevel_levels(0.0, &[(-2.0, 1.0), (0.0, 1.0), (-0.5, 0.0)], true, true).unwrap();
+        assert_eq!(levels, [(0.0, 0.0), (-2.0, 1.0), (-2.0, 2.0), (-2.5, 2.0)]);
+        let square = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .to_vec();
+        let mesh = mesh_for_bevel(
+            vec![square],
+            &Bevel {
+                levels,
+                cap_start: true,
+                cap_end: true,
+                uv: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(mesh.verts.len(), 16);
+        let shelf: f64 = mesh
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, face)| {
+                face.verts.len() == 4 && face.verts.iter().all(|&i| mesh.verts[i].z == -2.0)
+            })
+            .map(|(i, _)| mesh.face_area(i))
+            .sum();
+        assert!((shelf - 52.0).abs() < 1e-9);
+        assert!(bevel_levels(0.0, &[(0.0, -1.0), (1.0, 0.0)], true, true).is_err());
+        assert!(bevel_levels(0.0, &[(1.0, 0.0), (0.0, 1.0)], true, true).is_err());
+        assert!(bevel_levels(0.0, &[(1.0, 0.0), (0.0, 1.0), (0.0, -0.5)], false, false).is_err());
     }
 
     #[test]

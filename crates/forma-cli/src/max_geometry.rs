@@ -808,6 +808,218 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
     Ok(mesh)
 }
 
+struct Bevel {
+    levels: Vec<(f64, f64)>,
+    cap_start: bool,
+    cap_end: bool,
+    uv: bool,
+}
+
+fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String> {
+    let refs = references(&fields(record)?)?;
+    let params = scene.get(*refs.first().ok_or("Missing Bevel parameter reference")?)?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported Bevel parameter block".into());
+    }
+    let slots = inline_parameters::<18>(params)?;
+    if slots[2] != Some(0) || slots[3] != Some(0) || slots[4] != Some(1) || slots[7] != Some(0) {
+        return Err(
+            "Unsupported Bevel cap type, side interpolation, segments or intersection mode".into(),
+        );
+    }
+    let flag = |idx: usize| match slots[idx] {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err("Unsupported Bevel flag value"),
+    };
+    if flag(5)? {
+        return Err("Unsupported Bevel smoothing".into());
+    }
+    let number = |idx: usize| {
+        slots[idx]
+            .map(f32::from_bits)
+            .filter(|v| v.is_finite())
+            .map(f64::from)
+            .ok_or("Missing or animated Bevel level")
+    };
+    let mut levels = vec![(0.0, number(9)?)];
+    let direction = number(10)?.signum();
+    for (enabled, height, outline) in [(true, 10, 11), (flag(12)?, 13, 14), (flag(15)?, 16, 17)] {
+        if !enabled {
+            continue;
+        }
+        let (height, offset) = (number(height)?, number(outline)?);
+        if height == 0.0 && offset == 0.0 {
+            continue;
+        }
+        if height.abs() <= 1e-8 || height.signum() != direction {
+            return Err("Unsupported Bevel zero-height offset or height reversal".into());
+        }
+        let (z, outline) = levels.last().copied().unwrap();
+        levels.push((z + height, outline + offset));
+    }
+    if levels.len() < 2 {
+        return Err("Bevel has no nonzero levels".into());
+    }
+    Ok(Bevel {
+        levels,
+        cap_start: flag(0)?,
+        cap_end: flag(1)?,
+        uv: flag(6)?,
+    })
+}
+
+fn offset_convex_ring(outline: &[[f64; 2]], offset: f64) -> Result<Vec<[f64; 2]>, String> {
+    let n = outline.len();
+    if n < 3 || !offset.is_finite() {
+        return Err("Invalid Bevel offset input".into());
+    }
+
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+
+    let mut scale = 1.0f64;
+    for p in outline {
+        scale = scale.max(p[0].abs()).max(p[1].abs());
+    }
+
+    let mut dirs = Vec::with_capacity(n);
+    let mut normals = Vec::with_capacity(n);
+    let mut bases = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let a = outline[i];
+        let b = outline[(i + 1) % n];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if len <= 0.0 || !len.is_finite() {
+            return Err("Degenerate Bevel edge".into());
+        }
+        scale = scale.max(len);
+        let nrm = [d[1] / len, -d[0] / len]; // outward normal for CCW
+        dirs.push(d);
+        normals.push(nrm);
+        bases.push([a[0] + offset * nrm[0], a[1] + offset * nrm[1]]);
+    }
+
+    let eps = 1e-9 * (scale + offset.abs());
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let j = (i + n - 1) % n;
+        let p = bases[j];
+        let r = dirs[j];
+        let q = bases[i];
+        let s = dirs[i];
+        let den = cross(r, s);
+        let rl = (r[0] * r[0] + r[1] * r[1]).sqrt();
+        let sl = (s[0] * s[0] + s[1] * s[1]).sqrt();
+        if den.abs() <= 1e-12 * (1.0 + rl * sl) {
+            return Err("Parallel Bevel edges".into());
+        }
+        let t = cross([q[0] - p[0], q[1] - p[1]], s) / den;
+        let x = [p[0] + t * r[0], p[1] + t * r[1]];
+        if !x[0].is_finite() || !x[1].is_finite() {
+            return Err("Non-finite Bevel offset point".into());
+        }
+        out.push(x);
+    }
+
+    // Every new vertex must lie in every shifted half-plane.
+    for &x in &out {
+        for k in 0..n {
+            let d = [x[0] - bases[k][0], x[1] - bases[k][1]];
+            if dot(d, normals[k]) > eps {
+                return Err("Bevel offset exceeds its valid half-planes".into());
+            }
+        }
+    }
+
+    // Every new edge must still run in its original direction.
+    for i in 0..n {
+        let a = out[i];
+        let b = out[(i + 1) % n];
+        let e = [b[0] - a[0], b[1] - a[1]];
+        let el = (e[0] * e[0] + e[1] * e[1]).sqrt();
+        let dl = (dirs[i][0] * dirs[i][0] + dirs[i][1] * dirs[i][1]).sqrt();
+        if el <= eps || dot(e, dirs[i]) <= 1e-9 * el * dl {
+            return Err("Collapsed or inverted Bevel ring".into());
+        }
+    }
+
+    Ok(out)
+}
+
+fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<PolyMesh, String> {
+    if outlines.len() != 1 {
+        return Err("Unsupported Bevel with multiple outlines".into());
+    }
+    let mut outline = outlines.pop().unwrap();
+    if !(3..=1024).contains(&outline.len()) {
+        return Err("Unsupported Bevel contour size".into());
+    }
+    let origin = outline[0];
+    let span = outline
+        .iter()
+        .map(|&p| (p - origin).len())
+        .fold(0.0, f64::max);
+    if outline
+        .iter()
+        .any(|p| (p.z - origin.z).abs() > (span * 1e-6).max(1e-7))
+    {
+        return Err("Unsupported non-planar Bevel outline".into());
+    }
+    let signed_area: f64 = loop_edges(&outline)
+        .map(|(a, b)| (a - origin).cross(b - origin).z)
+        .sum();
+    if signed_area < 0.0 {
+        outline.reverse();
+    }
+    let is_strictly_convex = loop_edges(&outline).all(|(a, b)| {
+        outline
+            .iter()
+            .filter(|&&p| p != a && p != b)
+            .all(|&p| (b - a).cross(p - a).z > (span * span * 1e-12).max(1e-16))
+    });
+    if !is_strictly_convex {
+        return Err("Unsupported Bevel outline with flat, concave or crossing edges".into());
+    }
+    let original: Vec<_> = outline
+        .iter()
+        .map(|p| [p.x - origin.x, p.y - origin.y])
+        .collect();
+    let count = outline.len();
+    let height = settings.levels.last().unwrap().0;
+    let mut mesh = mesh_for_profiles(
+        vec![outline],
+        &Extrude {
+            amount: height,
+            segments: settings.levels.len() - 1,
+            cap_start: if height > 0.0 {
+                settings.cap_start
+            } else {
+                settings.cap_end
+            },
+            cap_end: if height > 0.0 {
+                settings.cap_end
+            } else {
+                settings.cap_start
+            },
+            uv: settings.uv,
+        },
+    )?;
+    for (ring, &(height, offset)) in settings.levels.iter().enumerate() {
+        let positions = offset_convex_ring(&original, offset)?;
+        for (vertex, [x, y]) in mesh.verts[ring * count..(ring + 1) * count]
+            .iter_mut()
+            .zip(positions)
+        {
+            *vertex = Vec3::new(x + origin.x, y + origin.y, height + origin.z);
+        }
+    }
+    Ok(mesh)
+}
+
 #[derive(Clone, Copy)]
 enum Projection {
     Planar,
@@ -1421,16 +1633,16 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     } else {
         let (modifier, upper) = stack
             .split_last()
-            .ok_or("Object has no supported mesh or Extrude")?;
+            .ok_or("Object has no supported mesh, Extrude or Bevel")?;
         let (modifier, upper, edited) = if scene.guid(scene.get(*modifier)?) == Some(0x60) {
-            let (extrude, rest) = upper
+            let (shape_modifier, rest) = upper
                 .split_last()
-                .ok_or("Edit Spline has no following Extrude")?;
+                .ok_or("Edit Spline has no following Extrude or Bevel")?;
             if applications.len() != stack.len() {
                 return Err("Missing Edit Spline modifier context".into());
             }
             (
-                *extrude,
+                *shape_modifier,
                 rest,
                 Some(edited_profiles(applications[upper.len()])?),
             )
@@ -1438,22 +1650,30 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
             (*modifier, upper, None)
         };
         let modifier = scene.get(modifier)?;
-        if scene.guid(modifier) != Some(0xa0) {
+        let modifier_type = scene.guid(modifier);
+        if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017)) {
             return Err(format!(
                 "Unsupported base modifier {}",
                 scene.class_name(modifier)
             ));
         }
-        let mut settings = extrusion(scene, modifier)?;
+        let mut extrude = if modifier_type == Some(0xa0) {
+            Some(extrusion(scene, modifier)?)
+        } else {
+            None
+        };
         let mut samples = 48;
         let mut upper = upper;
-        if edited.is_none() && scene.guid(base) == Some(0x1999) && applications.len() == stack.len()
-        {
-            if let Some((edit, rest)) = upper.split_last() {
-                if scene.guid(scene.get(*edit)?) == Some(0x50) {
-                    samples =
-                        circle_end_edit(scene, base, applications[rest.len()], &mut settings)?;
-                    upper = rest;
+        if let Some(settings) = &mut extrude {
+            if edited.is_none()
+                && scene.guid(base) == Some(0x1999)
+                && applications.len() == stack.len()
+            {
+                if let Some((edit, rest)) = upper.split_last() {
+                    if scene.guid(scene.get(*edit)?) == Some(0x50) {
+                        samples = circle_end_edit(scene, base, applications[rest.len()], settings)?;
+                        upper = rest;
+                    }
                 }
             }
         }
@@ -1468,10 +1688,14 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 Some(kind @ (0x1065 | 0x1999)) => {
                     vec![procedural_profile(scene, base, kind, samples)?]
                 }
-                _ => return Err("Unsupported shape beneath Extrude".into()),
+                _ => return Err("Unsupported shape beneath Extrude or Bevel".into()),
             }
         };
-        (mesh_for_profiles(outlines, &settings)?, upper)
+        let mesh = match extrude {
+            Some(settings) => mesh_for_profiles(outlines, &settings)?,
+            None => mesh_for_bevel(outlines, &bevel_settings(scene, modifier)?)?,
+        };
+        (mesh, upper)
     };
     for &id in upper {
         let modifier = scene.get(id)?;
@@ -1831,6 +2055,42 @@ mod tests {
         let input = Vec3::new(-2.0, 3.0, 1.25);
         let restored = transform.inverse().unwrap().apply(transform.apply(input));
         assert!((restored - input).len() < 1e-12);
+    }
+
+    #[test]
+    fn bevel_preserves_cumulative_ring_dimensions_and_cap_uvs() {
+        let points = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .to_vec();
+        let mut settings = Bevel {
+            levels: vec![(0.0, 0.0), (1.0, 1.0), (8.0, 1.0), (9.0, 0.0)],
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        };
+        let mesh = mesh_for_bevel(vec![points.clone()], &settings).unwrap();
+        for (ring, (height, width)) in
+            mesh.verts
+                .chunks_exact(4)
+                .zip([(0.0, 10.0), (1.0, 12.0), (8.0, 12.0), (9.0, 10.0)])
+        {
+            assert!(ring.iter().all(|p| (p.z - height).abs() < 1e-9));
+            assert!(((ring[1] - ring[0]).len() - width).abs() < 1e-9);
+        }
+        assert_eq!(mesh.faces.len(), 16);
+        for face in &mesh.faces {
+            assert_eq!(face.verts.len(), face.uvs.len());
+            if face.verts.len() == 3 {
+                let [a, b, c] = [
+                    mesh.verts[face.verts[0]],
+                    mesh.verts[face.verts[1]],
+                    mesh.verts[face.verts[2]],
+                ];
+                assert_eq!((b - a).cross(c - a).z.is_sign_positive(), a.z > 0.0);
+            }
+        }
+        settings.levels[1].1 = -5.0;
+        assert!(mesh_for_bevel(vec![points], &settings).is_err());
     }
 
     #[test]

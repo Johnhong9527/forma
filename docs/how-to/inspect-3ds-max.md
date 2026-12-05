@@ -70,6 +70,15 @@ gizmos and region-limited deformation are unsupported. See the
 [Autodesk Bend modifier reference](https://help.autodesk.com/cloudhelp/2019/ENU/3DSMax-MAXScript/files/GUID-8368DDA3-2234-4355-9162-9FBB6A51E07E.htm)
 for the modifier axes.
 
+Loft can reconstruct a preview sweep for an open single-segment path and
+one closed section at the path start, using the saved path transform, a
+neutral deformation setup and the observed capped skin settings. The
+converter transports a section frame along the path and reports the result
+as a preview. Multiple sections, non-neutral deformation curves and
+non-default placement adjustments are unsupported.
+See [Autodesk's Loft reference](https://help.autodesk.com/cloudhelp/2027/ENU/3DSMax-Modeling/files/creating_geometry/compound_objects/GUID-4CCA4890-83E8-41C6-9FFB-0A3959194CCA.html)
+for native Loft behavior.
+
 Nested derived-object records are read as one modifier stack, preserving
 the saved order and each wrapper's local contexts. Missing contexts in one
 wrapper do not change the associations in another.

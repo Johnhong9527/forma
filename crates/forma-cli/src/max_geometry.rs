@@ -364,6 +364,11 @@ struct Knot {
 }
 
 fn profiles(payload: &[u8]) -> Result<Vec<Vec<Knot>>, String> {
+    spline_profiles(payload, true)
+}
+
+fn spline_profiles(payload: &[u8], closed: bool) -> Result<Vec<Vec<Knot>>, String> {
+    let min_knots = if closed { 3 } else { 2 };
     let mut queue = vec![(payload, 0)];
     let mut found = Vec::new();
     let mut total_knots = 0;
@@ -379,10 +384,10 @@ fn profiles(payload: &[u8]) -> Result<Vec<Vec<Knot>>, String> {
                 .and_then(word)
                 .ok_or("Missing knot count")? as usize;
             if found.len() >= 64
-                || value(&parts, 0x290d).and_then(word) != Some(1)
-                || !(3..=20_000).contains(&count)
+                || value(&parts, 0x290d).and_then(word) != Some(u32::from(closed))
+                || !(min_knots..=20_000).contains(&count)
             {
-                return Err("Expected a closed MAX spline with a supported knot count".into());
+                return Err("Unexpected MAX spline closure or knot count".into());
             }
             total_knots += count;
             if total_knots > 20_000 {
@@ -1172,8 +1177,15 @@ fn modifier_context(data: &[u8]) -> Result<Transform, String> {
     if data.len() != 52 {
         return Err("Invalid MAX modifier context matrix".into());
     }
+    saved_matrix3(&data[..48])
+}
+
+fn saved_matrix3(data: &[u8]) -> Result<Transform, String> {
+    if data.len() != 48 {
+        return Err("Invalid MAX Matrix3 size".into());
+    }
     // Serialized Matrix3 rows act on row vectors. Transform uses columns.
-    let m = floats(&data[..48])?;
+    let m = floats(data)?;
     Ok(Transform {
         linear: [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]],
         translation: point(&m[9..])?,
@@ -1926,6 +1938,245 @@ fn modifier_stack<'scene, 'data>(
     Ok((object, stack))
 }
 
+fn neutral_loft_curve(scene: &Scene<'_>, index: u32, channel: usize) -> Result<(), String> {
+    let record = scene.get(index)?;
+    if scene.guid(record) != Some(0x1036) {
+        return Err("Unknown MAX Loft curve reference".into());
+    }
+    let parts = fields(record)?;
+    if value(&parts, 0x1020).and_then(word) != Some(0) {
+        return Err("Unsupported active MAX Loft deformation".into());
+    }
+    let mut keys = parts.iter().filter(|field| field.id == 0x1030);
+    if channel >= 6 {
+        return if keys.next().is_none() {
+            Ok(())
+        } else {
+            Err("Unsupported MAX Loft fit curve".into())
+        };
+    }
+    let output = if channel < 2 { 100.0 } else { 0.0 };
+    if value(&parts, 0x1000).and_then(word) != Some(2) {
+        return Err("Unsupported MAX Loft curve key count".into());
+    }
+    for time in [0.0, 100.0] {
+        let key = keys.next().ok_or("Missing MAX Loft curve key")?;
+        let fields = fields(key)?;
+        let data = floats(value(&fields, 0x1000).ok_or("Missing MAX Loft curve values")?)?;
+        if data.len() != 7 || data[..6] != [time, output, time, output, time, output] {
+            return Err("Unsupported non-neutral MAX Loft deformation".into());
+        }
+    }
+    if keys.next().is_some() {
+        return Err("Unexpected extra MAX Loft curve key".into());
+    }
+    Ok(())
+}
+
+fn loft_section(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Vec<Vec3>, String> {
+    let (base, stack) = modifier_stack(scene, record)?;
+    let (points, transforms) = if let Some((edit, rest)) = stack.split_last() {
+        if scene.guid(scene.get(edit.reference)?) != Some(0x60) {
+            return Err("Unsupported MAX Loft section modifier".into());
+        }
+        let local = edit
+            .application
+            .as_ref()
+            .ok_or("Missing Loft section Edit Spline context")?;
+        let profiles = edited_profiles(local)?;
+        if profiles.len() != 1 {
+            return Err("Unsupported MAX Loft section with multiple contours".into());
+        }
+        (sampled(&profiles[0]), rest)
+    } else if scene.guid(base) == Some(0x1999) {
+        (procedural_profile(scene, base, 0x1999, 48)?, &[][..])
+    } else if matches!(scene.guid(base), Some(0xa | 0x1040)) {
+        let profiles = profiles(base.payload)?;
+        if profiles.len() != 1 {
+            return Err("Unsupported MAX Loft section with multiple contours".into());
+        }
+        (sampled(&profiles[0]), &[][..])
+    } else {
+        return Err("Unsupported MAX Loft section shape".into());
+    };
+    let mut points = points;
+    for entry in transforms.iter().rev() {
+        let modifier = scene.get(entry.reference)?;
+        if scene.guid(modifier) != Some(0x25215824) {
+            return Err("Unsupported MAX Loft section transform".into());
+        }
+        let refs = references(&fields(modifier)?)?;
+        let [gizmo, center, ..] = refs.as_slice() else {
+            return Err("Missing MAX Loft section XForm gizmo".into());
+        };
+        let center = point(&control_values(
+            scene,
+            *center,
+            &[0x2008, 0x442312],
+            &[0x2503],
+        )?)?;
+        if center.len_sq() > 1e-12 {
+            return Err("Unsupported moved MAX Loft section XForm center".into());
+        }
+        let context = fields(
+            entry
+                .application
+                .as_ref()
+                .ok_or("Missing Loft section XForm context")?,
+        )?;
+        let context =
+            modifier_context(value(&context, 0x2510).ok_or("Missing Loft section XForm matrix")?)?;
+        let transform = context
+            .inverse()?
+            .compose(prs_transform(scene, *gizmo)?)
+            .compose(context);
+        for point in &mut points {
+            *point = transform.apply(*point);
+        }
+    }
+    Ok(points)
+}
+
+fn transport_axis(old_tangent: Vec3, tangent: Vec3, axis: Vec3) -> Option<Vec3> {
+    let d = old_tangent.dot(tangent);
+    let denom = 1.0 + d;
+    if denom <= 1e-6 {
+        return None;
+    }
+    let v = old_tangent.cross(tangent);
+    Some(axis * d + v.cross(axis) + v * (v.dot(axis) / denom))
+}
+
+fn sweep_loft(
+    section: Vec<Vec3>,
+    path: &[Knot],
+    steps: usize,
+    caps: [bool; 2],
+) -> Result<PolyMesh, String> {
+    let [start, end] = path else {
+        return Err("Unsupported MAX Loft path with multiple spline segments".into());
+    };
+    let mut mesh = mesh_for_profiles(
+        vec![section],
+        &Extrude {
+            amount: 1.0,
+            segments: steps,
+            cap_start: caps[0],
+            cap_end: caps[1],
+            uv: true,
+        },
+    )?;
+    let width = mesh.verts.len() / (steps + 1);
+    let profile = mesh.verts[..width].to_vec();
+    let mut previous = None;
+    for (i, ring) in mesh.verts.chunks_exact_mut(width).enumerate() {
+        let t = i as f64 / steps as f64;
+        let u = 1.0 - t;
+        let (center, tangent) = if start.linear {
+            (start.point.lerp(end.point, t), end.point - start.point)
+        } else {
+            let center = start.point * (u * u * u)
+                + start.outgoing * (3.0 * u * u * t)
+                + end.incoming * (3.0 * u * t * t)
+                + end.point * (t * t * t);
+            let tangent = (start.outgoing - start.point) * (u * u)
+                + (end.incoming - start.outgoing) * (2.0 * u * t)
+                + (end.point - end.incoming) * (t * t);
+            (center, tangent)
+        };
+        if tangent.len_sq() <= 1e-16 {
+            return Err("Degenerate MAX Loft path tangent".into());
+        }
+        let tangent = tangent.normalized();
+        let x_axis = if let Some((old_tangent, axis)) = previous {
+            transport_axis(old_tangent, tangent, axis).ok_or("Reversing MAX Loft path tangent")?
+        } else {
+            let seed = if tangent.x.abs() < 0.95 {
+                Vec3::new(1.0, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            seed - tangent * seed.dot(tangent)
+        };
+        let x_axis = x_axis.normalized();
+        let y_axis = tangent.cross(x_axis);
+        previous = Some((tangent, x_axis));
+        for (vertex, p) in ring.iter_mut().zip(&profile) {
+            *vertex = center + x_axis * p.x + y_axis * p.y + tangent * p.z;
+        }
+    }
+    Ok(mesh)
+}
+
+fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> {
+    let parts = fields(record)?;
+    if value(&parts, 0x097e).and_then(word) != Some(1) {
+        return Err("Unsupported MAX Loft with multiple sections".into());
+    }
+    let refs = references(&parts)?;
+    let [curves @ .., path, section] = refs.as_slice() else {
+        return Err("Incomplete MAX Loft references".into());
+    };
+    if curves.len() != 8 {
+        return Err("Unsupported MAX Loft reference layout".into());
+    }
+    for (channel, &index) in curves.iter().enumerate() {
+        neutral_loft_curve(scene, index, channel)?;
+    }
+    let [_, path_steps] = words(value(&parts, 0x0a82).ok_or("Missing MAX Loft step settings")?)?
+        .try_into()
+        .map_err(|_| "Invalid MAX Loft step settings")?;
+    let steps = (path_steps as usize)
+        .checked_add(1)
+        .filter(|&n| n <= 128)
+        .ok_or("Unsupported MAX Loft path steps")?;
+    let section_frame = chunks(value(&parts, 0x0988).ok_or("Missing MAX Loft section frame")?)?;
+    if value(&section_frame, 0x03f2).and_then(word) != Some(0) {
+        return Err("Unsupported MAX Loft section away from the path origin".into());
+    }
+    let section_frame =
+        chunks(value(&section_frame, 0x03e8).ok_or("Missing MAX Loft section placement")?)?;
+    let has_identity_frame = |fields: &[Chunk<'_>]| -> Result<bool, String> {
+        let transform =
+            chunks(value(fields, 0x03ed).ok_or("Missing MAX Loft placement adjustment")?)?;
+        let transform =
+            saved_matrix3(value(&transform, 0x03e8).ok_or("Missing MAX Loft placement matrix")?)?;
+        let offset = floats(value(fields, 0x03fc).ok_or("Missing MAX Loft placement offset")?)?;
+        Ok(transform.linear == Transform::IDENTITY.linear
+            && transform.translation == Vec3::ZERO
+            && offset == [0.0; 3])
+    };
+    let frame = chunks(value(&parts, 0x0974).ok_or("Missing MAX Loft path frame")?)?;
+    if !has_identity_frame(&section_frame)? || !has_identity_frame(&frame)? {
+        return Err("Unsupported MAX Loft path or section placement adjustment".into());
+    }
+    let frame = chunks(value(&frame, 0x03e8).ok_or("Missing MAX Loft path transform")?)?;
+    let frame = saved_matrix3(value(&frame, 0x03e8).ok_or("Missing MAX Loft path matrix")?)?;
+    let path = scene.get(*path)?;
+    if !matches!(scene.guid(path), Some(0xa | 0x1040)) {
+        return Err("Unsupported MAX Loft path shape".into());
+    }
+    let mut paths = spline_profiles(path.payload, false)?;
+    if paths.len() != 1 {
+        return Err("Unsupported MAX Loft with multiple paths".into());
+    }
+    let path = &mut paths[0];
+    for knot in path.iter_mut() {
+        knot.point = frame.apply(knot.point);
+        knot.incoming = frame.apply(knot.incoming);
+        knot.outgoing = frame.apply(knot.outgoing);
+    }
+    let profile = loft_section(scene, scene.get(*section)?)?;
+    // Constrain reconstruction to the observed capped skin layout.
+    // Other combinations need comparison with a native MAX export.
+    if words(value(&parts, 0x0aa0).ok_or("Missing MAX Loft skin options")?)? != [1, 1]
+        || words(value(&parts, 0x0aaa).ok_or("Missing MAX Loft skin options")?)? != [1, 1]
+    {
+        return Err("Unsupported MAX Loft skin options".into());
+    }
+    sweep_loft(profile, path, steps, [true, true])
+}
+
 struct Part {
     name: String,
     group: String,
@@ -1950,6 +2201,10 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         (editable_mesh(base, &name)?, stack)
     } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
         (editable_poly(base, &name)?, stack)
+    } else if scene.guid(base) == Some(0x10b0) {
+        let mesh = loft_mesh(scene, base)?;
+        eprintln!("WARNING: {name}: Loft sweep reconstructed for preview");
+        (mesh, stack)
     } else {
         let (modifier, upper) = stack
             .split_last()
@@ -2180,6 +2435,43 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loft_keeps_section_dimensions_along_a_curved_path() {
+        let v = Vec3::new;
+        let profile = vec![
+            v(-1.0, -1.0, 0.0),
+            v(1.0, -1.0, 0.0),
+            v(1.0, 1.0, 0.0),
+            v(-1.0, 1.0, 0.0),
+        ];
+        let path = [
+            Knot {
+                point: v(0.0, 0.0, 0.0),
+                incoming: Vec3::ZERO,
+                outgoing: v(0.0, 0.0, 5.0),
+                linear: false,
+            },
+            Knot {
+                point: v(10.0, 0.0, 10.0),
+                incoming: v(5.0, 0.0, 10.0),
+                outgoing: Vec3::ZERO,
+                linear: false,
+            },
+        ];
+        let mesh = sweep_loft(profile, &path, 12, [true, true]).unwrap();
+        assert_eq!(mesh.verts.len(), 52);
+        for (i, ring) in mesh.verts.chunks_exact(4).enumerate() {
+            assert!(((ring[1] - ring[0]).len() - 2.0).abs() < 1e-9);
+            if i == 12 {
+                let center = ring.iter().fold(Vec3::ZERO, |sum, &point| sum + point) / 4.0;
+                assert!((center - path[1].point).len() < 1e-9);
+                assert!(ring.iter().all(|point| (point.x - center.x).abs() < 1e-9));
+            }
+        }
+        assert_eq!(mesh.faces.len(), 52);
+        assert!(transport_axis(v(0.0, 0.0, 1.0), v(0.0, 0.0, -1.0), v(1.0, 0.0, 0.0)).is_none());
+    }
 
     #[test]
     fn bend_deforms_a_quarter_turn_and_preserves_the_zero_radius_identity() {

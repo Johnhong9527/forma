@@ -467,6 +467,7 @@ fn procedural_profile(
     scene: &Scene<'_>,
     record: &Chunk<'_>,
     kind: u64,
+    circle_samples: u32,
 ) -> Result<Vec<Vec3>, String> {
     let parts = fields(record)?;
     let params = scene.get(node_reference(&parts, 1)?.ok_or("Missing MAX shape parameters")?)?;
@@ -485,8 +486,8 @@ fn procedural_profile(
         return Err("Non-positive MAX shape dimension".into());
     }
     if kind == 0x1999 {
-        let points = (0..48).map(|index| {
-            let angle = f64::from(index) * std::f64::consts::TAU / 48.0;
+        let points = (0..circle_samples).map(|index| {
+            let angle = f64::from(index) * std::f64::consts::TAU / f64::from(circle_samples);
             Vec3::new(angle.cos() * length, angle.sin() * length, 0.0)
         });
         return Ok(points.collect());
@@ -973,6 +974,95 @@ fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     Ok(mesh)
 }
 
+fn circle_end_edit(
+    scene: &Scene<'_>,
+    base: &Chunk<'_>,
+    application: &Chunk<'_>,
+    settings: &mut Extrude,
+) -> Result<u32, String> {
+    // The stored indices identify the complete end ring. Do not replay
+    // per-vertex edits on a procedural shape with reconstructed vertex order.
+    if settings.segments != 1 || !settings.cap_start || !settings.cap_end || settings.uv {
+        return Err("Unsupported Edit Mesh circle extrusion settings".into());
+    }
+    let parts = fields(base)?;
+    let interpolation =
+        scene.get(node_reference(&parts, 2)?.ok_or("Missing spline interpolation settings")?)?;
+    if scene.guid(interpolation) != Some(8) {
+        return Err("Unsupported spline interpolation parameter block".into());
+    }
+    let steps = inline_parameters::<3>(interpolation)?[0]
+        .filter(|steps| *steps <= 100)
+        .ok_or("Unsupported spline interpolation steps")?;
+    let samples = 4 * (steps + 1);
+    let app = fields(application)?;
+    let context = value(&app, 0x2510).ok_or("Missing Edit Mesh context matrix")?;
+    if context.len() != 52 || floats(&context[..36])? != Transform::IDENTITY.linear.concat() {
+        return Err("Unsupported Edit Mesh context axes".into());
+    }
+    let local = chunks(value(&app, 0x2512).ok_or("Missing Edit Mesh local data")?)?;
+    if local
+        .iter()
+        .any(|field| !matches!(field.id, 0x2740 | 0x4000))
+    {
+        return Err("Unsupported Edit Mesh local operations".into());
+    }
+    let delta = chunks(value(&local, 0x4000).ok_or("Unsupported Edit Mesh delta layout")?)?;
+    let shift = circle_end_shift(&delta, samples)?;
+    if (settings.amount + shift).signum() != settings.amount.signum()
+        || (settings.amount + shift).abs() <= 1e-8
+    {
+        return Err("Edit Mesh reverses or collapses the circle extrusion".into());
+    }
+    settings.amount += shift;
+    Ok(samples)
+}
+
+fn circle_end_shift(delta: &[Chunk<'_>], samples: u32) -> Result<f64, String> {
+    if delta
+        .iter()
+        .any(|field| !matches!(field.id, 0x0100 | 0x0110 | 0x0140 | 0x0300 | 0x0400))
+        || value(delta, 0x0100).and_then(word) != Some(samples * 2)
+        || value(delta, 0x0110).and_then(word) != Some(samples * 4 - 4)
+        || value(delta, 0x0300).and_then(word) != Some(2)
+    {
+        return Err("Edit Mesh includes unsupported changes or mismatched input topology".into());
+    }
+    let rows = counted_rows(
+        value(delta, 0x0140).ok_or("Missing Edit Mesh vertex moves")?,
+        16,
+    )?;
+    if rows.len() != samples as usize * 16 {
+        return Err("Edit Mesh does not move one complete extrusion end".into());
+    }
+    let mut heights = Vec::with_capacity(samples as usize);
+    let mut seen = vec![false; samples as usize];
+    const POSITION_TOLERANCE: f64 = 0.001;
+    for row in rows.chunks_exact(16) {
+        let index = word(row).ok_or("Missing Edit Mesh vertex index")?;
+        let slot = index
+            .checked_sub(samples)
+            .and_then(|index| seen.get_mut(index as usize))
+            .ok_or("Edit Mesh moves vertices outside the extrusion end")?;
+        if std::mem::replace(slot, true) {
+            return Err("Duplicate Edit Mesh vertex move".into());
+        }
+        let move_by = floats(&row[4..])?;
+        if move_by[0].abs() > POSITION_TOLERANCE || move_by[1].abs() > POSITION_TOLERANCE {
+            return Err("Edit Mesh moves the extrusion end sideways".into());
+        }
+        heights.push(move_by[2]);
+    }
+    let shift = heights.iter().sum::<f64>() / f64::from(samples);
+    if heights
+        .iter()
+        .any(|height| (height - shift).abs() > POSITION_TOLERANCE)
+    {
+        return Err("Edit Mesh moves the extrusion end non-uniformly".into());
+    }
+    Ok(shift)
+}
+
 struct Part {
     name: String,
     group: String,
@@ -1002,6 +1092,10 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     } else {
         (object, &[][..])
     };
+    let applications: Vec<_> = object_fields
+        .iter()
+        .filter(|field| field.id == 0x2500)
+        .collect();
     let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
     } else {
@@ -1015,15 +1109,24 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 scene.class_name(modifier)
             ));
         }
+        let mut settings = extrusion(scene, modifier)?;
+        let mut samples = 48;
+        let mut upper = upper;
+        if scene.guid(base) == Some(0x1999) && applications.len() == stack.len() {
+            if let Some((edit, rest)) = upper.split_last() {
+                if scene.guid(scene.get(*edit)?) == Some(0x50) {
+                    samples =
+                        circle_end_edit(scene, base, applications[rest.len()], &mut settings)?;
+                    upper = rest;
+                }
+            }
+        }
         let contour = match scene.guid(base) {
             Some(0x1040 | 0x000a) => sampled(&profile(base)?),
-            Some(kind @ (0x1065 | 0x1999)) => procedural_profile(scene, base, kind)?,
+            Some(kind @ (0x1065 | 0x1999)) => procedural_profile(scene, base, kind, samples)?,
             _ => return Err("Unsupported shape beneath Extrude".into()),
         };
-        (
-            mesh_for_profile(contour, &extrusion(scene, modifier)?)?,
-            upper,
-        )
+        (mesh_for_profile(contour, &settings)?, upper)
     };
     for &id in upper {
         let modifier = scene.get(id)?;
@@ -1035,10 +1138,6 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         }
     }
     if !upper.is_empty() {
-        let applications: Vec<_> = object_fields
-            .iter()
-            .filter(|field| field.id == 0x2500)
-            .collect();
         if applications.len() == stack.len() {
             for (index, id) in upper.iter().enumerate().rev() {
                 let result = UvwMap::read(scene, scene.get(*id)?, applications[index])
@@ -1186,6 +1285,36 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_a_uniform_end_shift_and_rejects_partial_or_repeated_moves() {
+        let points = 8u32.to_le_bytes();
+        let faces = 12u32.to_le_bytes();
+        let level = 2u32.to_le_bytes();
+        let evaluate = |indices: [u32; 4], heights: [f32; 4]| {
+            let mut moves = 4u32.to_le_bytes().to_vec();
+            for (index, height) in indices.into_iter().zip(heights) {
+                moves.extend(index.to_le_bytes());
+                moves.extend([0.0f32, 0.0, height].into_iter().flat_map(f32::to_le_bytes));
+            }
+            let delta = [
+                (0x0100, points.as_slice()),
+                (0x0110, faces.as_slice()),
+                (0x0140, moves.as_slice()),
+                (0x0300, level.as_slice()),
+            ]
+            .map(|(id, payload)| Chunk {
+                id,
+                payload,
+                is_container: false,
+            });
+            circle_end_shift(&delta, 4)
+        };
+        assert_eq!(evaluate([7, 5, 6, 4], [2.0; 4]).unwrap(), 2.0);
+        assert!(evaluate([3, 5, 6, 7], [2.0; 4]).is_err());
+        assert!(evaluate([7, 5, 6, 7], [2.0; 4]).is_err());
+        assert!(evaluate([4, 5, 6, 7], [2.0, 2.0, 2.1, 2.0]).is_err());
+    }
 
     #[test]
     fn restores_numbered_editable_mesh_uvs_after_an_invalid_face() {

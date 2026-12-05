@@ -37,7 +37,10 @@ texture channel. It also reconstructs a single closed Line or SplineShape
 profile per object, including legacy split knot records, and builds profiles
 from saved Rectangle and Circle parameters. Extrude adds sides, segments,
 caps and basic texture coordinates. Rounded and circular outlines are
-tessellated for preview.
+tessellated for preview. The converter recognizes a move-only Edit Mesh
+record above a single-segment capped Circle Extrude when the entire end
+ring is shifted along the extrusion axis. Other vertex edits and topology
+changes in this modifier are unsupported.
 
 Supported saved position, XYZ/Euler and TCB rotation, scale and parent
 transforms are baked into named meshes. Choose the source unit explicitly.

@@ -24,7 +24,37 @@ after decompression. Some older scenes store links in legacy metadata or
 inside individual plugin records. An empty asset list may occur for such a
 scene even when it uses textures and external assets.
 
-This first step provides scene diagnostics. Evaluating modifier stacks,
-recovering mesh geometry, preserving the scene graph on export and
-converting MAX files to GLB are future work. The existing
-`forma inspect` command remains available for GLB, OBJ and STL.
+
+## Convert an Extrude mesh to GLB
+
+```sh
+target/release/forma convert-max part.max --out part.glb --unit mm
+target/release/forma verify-glb --json part.glb
+```
+
+The native prototype converts a single closed legacy Line or SplineShape
+profile per object, followed by the legacy Extrude modifier. It reads
+supported saved position, TCB rotation, scale and parent transforms, then
+bakes those transforms into named meshes. The export retains the group
+names and generates sides, segments, caps and basic Extrude UVs.
+Choose the MAX scene's source unit explicitly.
+
+Unsupported objects and modifiers produce warnings. The converter can
+return a partial preview and reports how many mesh nodes were exported.
+It skips material conversion and UVW Map overrides. The existing .max input
+and an existing output path are preserved.
+
+## Verify an existing GLB
+
+```sh
+target/release/forma verify-glb --json existing.glb
+```
+
+This read-only check reports nodes, meshes, primitives, triangle counts,
+materials, textures, images, skins, animations and vertex attributes,
+including custom names. It checks GLB framing, JSON structure, buffer
+and accessor ranges, matching vertex attribute counts, and dense embedded
+indices. Ordinary node instances are counted separately from mesh geometry.
+The verifier does not open URIs, decode texture images or evaluate animations.
+Sparse accessor ranges are checked and sparse index values remain unverified.
+`forma inspect` continues to provide geometry analysis for loaded meshes.

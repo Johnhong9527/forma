@@ -42,13 +42,13 @@ struct Report {
     warnings: Vec<String>,
 }
 
-struct Chunk<'a> {
-    id: u16,
-    is_container: bool,
-    payload: &'a [u8],
+pub(crate) struct Chunk<'a> {
+    pub id: u16,
+    pub is_container: bool,
+    pub payload: &'a [u8],
 }
 
-fn chunks(mut bytes: &[u8]) -> Result<Vec<Chunk<'_>>, String> {
+pub(crate) fn chunks(mut bytes: &[u8]) -> Result<Vec<Chunk<'_>>, String> {
     let mut result = Vec::new();
     while !bytes.is_empty() {
         let (id, flags) = match bytes {
@@ -114,7 +114,7 @@ fn read_stream<F: Read + std::io::Seek>(
     result.map_err(|err| format!("{name}: {err}"))
 }
 
-fn utf16(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn utf16(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() % 2 != 0 {
         return Err("invalid UTF-16 string length".into());
     }
@@ -171,17 +171,29 @@ fn asset_records(mut bytes: &[u8], has_resolved_path: bool) -> Result<Vec<Asset>
     Ok(assets)
 }
 
-fn class_records(bytes: &[u8]) -> Result<Vec<(String, Option<u32>)>, String> {
+pub(crate) struct Class {
+    pub name: String,
+    pub guid: Option<u64>,
+    pub super_id: Option<u32>,
+}
+
+fn class_records(bytes: &[u8]) -> Result<Vec<Class>, String> {
     chunks(bytes)?
         .into_iter()
         .map(|entry| {
             let mut name = format!("0x{:04x}", entry.id);
             let mut super_id = None;
+            let mut guid = None;
             if entry.is_container {
                 for field in chunks(entry.payload)? {
                     match field.id {
                         0x2042 => name = utf16(field.payload)?,
                         0x2060 => {
+                            guid = field
+                                .payload
+                                .get(4..12)
+                                .and_then(|value| value.try_into().ok())
+                                .map(u64::from_le_bytes);
                             super_id = field
                                 .payload
                                 .get(12..16)
@@ -192,12 +204,16 @@ fn class_records(bytes: &[u8]) -> Result<Vec<(String, Option<u32>)>, String> {
                     }
                 }
             }
-            Ok((name, super_id))
+            Ok(Class {
+                name,
+                guid,
+                super_id,
+            })
         })
         .collect()
 }
 
-fn word(bytes: &[u8]) -> Option<u32> {
+pub(crate) fn word(bytes: &[u8]) -> Option<u32> {
     bytes.get(..4)?.try_into().ok().map(u32::from_le_bytes)
 }
 
@@ -244,38 +260,21 @@ fn legacy_extrusion(index: usize, records: &[Chunk<'_>]) -> Result<Extrusion, St
     Ok(extrusion)
 }
 
-fn inspect<F: Read + std::io::Seek>(mut file: cfb::CompoundFile<F>) -> Result<Report, String> {
-    let mut streams: Vec<_> = file
-        .read_root_storage()
-        .filter(|entry| entry.is_stream())
-        .map(|entry| StreamInfo {
-            name: entry.name().to_owned(),
-            bytes: entry.len(),
-        })
-        .collect();
-    streams.sort_by(|left, right| left.name.cmp(&right.name));
+pub(crate) struct SourceScene {
+    pub scene_stream: &'static str,
+    pub data: Vec<u8>,
+    pub class_directory: Option<&'static str>,
+    pub classes: Vec<Class>,
+}
+
+pub(crate) fn read_scene<F: Read + std::io::Seek>(
+    file: &mut cfb::CompoundFile<F>,
+) -> Result<SourceScene, String> {
     let scene_stream = ["Scene", "Scene_Compressed"]
         .into_iter()
         .find(|name| file.is_stream(name))
         .ok_or("MAX container has no root Scene or Scene_Compressed stream")?;
-    let scene = read_stream(&mut file, scene_stream)?;
-    // The compressed stream variant can mark its scene root as running
-    // to the end of the decoded stream instead of storing a chunk length.
-    const OPEN_SCENE: [u8; 14] = [
-        0x28, 0x20, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    ];
-    let root = if scene_stream.ends_with("_Compressed") && scene.starts_with(&OPEN_SCENE) {
-        &scene[OPEN_SCENE.len()..]
-    } else {
-        chunks(&scene)?
-            .into_iter()
-            .next()
-            .filter(|chunk| chunk.is_container)
-            .ok_or("MAX Scene stream has no scene root")?
-            .payload
-    };
-    let records = chunks(root).map_err(|err| format!("{scene_stream}: {err}"))?;
-
+    let scene = read_stream(file, scene_stream)?;
     let class_directory = [
         "ClassDirectory3",
         "ClassDirectory3_Compressed",
@@ -286,9 +285,8 @@ fn inspect<F: Read + std::io::Seek>(mut file: cfb::CompoundFile<F>) -> Result<Re
     ]
     .into_iter()
     .find(|name| file.is_stream(name));
-    let mut warnings = Vec::new();
     let classes = if let Some(name) = class_directory {
-        let bytes = read_stream(&mut file, name)?;
+        let bytes = read_stream(file, name)?;
         const CLASS_MARKER: [u8; 6] = [0x04, 0x22, 0xff, 0xff, 0xff, 0xff];
         let payload = if name.ends_with("_Compressed") {
             bytes.strip_prefix(&CLASS_MARKER).unwrap_or(&bytes)
@@ -297,25 +295,70 @@ fn inspect<F: Read + std::io::Seek>(mut file: cfb::CompoundFile<F>) -> Result<Re
         };
         class_records(payload).map_err(|err| format!("{name}: {err}"))?
     } else {
-        warnings.push("Class directory missing; scene class IDs are reported without names".into());
         Vec::new()
     };
+    Ok(SourceScene {
+        scene_stream,
+        data: scene,
+        class_directory,
+        classes,
+    })
+}
+
+pub(crate) fn scene_records<'a>(
+    scene: &'a [u8],
+    scene_stream: &str,
+) -> Result<Vec<Chunk<'a>>, String> {
+    // The compressed stream variant can mark its scene root as running
+    // to the end of the decoded stream instead of storing a chunk length.
+    const OPEN_SCENE: [u8; 14] = [
+        0x28, 0x20, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    let root = if scene_stream.ends_with("_Compressed") && scene.starts_with(&OPEN_SCENE) {
+        &scene[OPEN_SCENE.len()..]
+    } else {
+        chunks(scene)?
+            .into_iter()
+            .next()
+            .filter(|chunk| chunk.is_container)
+            .ok_or("MAX Scene stream has no scene root")?
+            .payload
+    };
+    chunks(root).map_err(|err| format!("{scene_stream}: {err}"))
+}
+
+fn inspect<F: Read + std::io::Seek>(mut file: cfb::CompoundFile<F>) -> Result<Report, String> {
+    let mut streams: Vec<_> = file
+        .read_root_storage()
+        .filter(|entry| entry.is_stream())
+        .map(|entry| StreamInfo {
+            name: entry.name().to_owned(),
+            bytes: entry.len(),
+        })
+        .collect();
+    streams.sort_by(|left, right| left.name.cmp(&right.name));
+    let source = read_scene(&mut file)?;
+    let records = scene_records(&source.data, source.scene_stream)?;
+    let mut warnings = Vec::new();
+    if source.class_directory.is_none() {
+        warnings.push("Class directory missing; scene class IDs are reported without names".into());
+    }
     let mut scene_classes = BTreeMap::new();
     let mut scene_nodes = 0;
     let mut extrusions = Vec::new();
     for (index, record) in records.iter().enumerate() {
-        let name = if let Some((name, super_id)) = classes.get(usize::from(record.id)) {
-            scene_nodes += usize::from(*super_id == Some(1));
-            if name == "Extrude" {
+        let name = if let Some(class) = source.classes.get(usize::from(record.id)) {
+            scene_nodes += usize::from(class.super_id == Some(1));
+            if class.name == "Extrude" {
                 match legacy_extrusion(index, &records) {
                     Ok(extrusion) => extrusions.push(extrusion),
                     Err(err) => warnings.push(format!("Extrude record {index}: {err}")),
                 }
             }
-            if name.is_empty() {
+            if class.name.is_empty() {
                 format!("0x{:04x}", record.id)
             } else {
-                name.clone()
+                class.name.clone()
             }
         } else {
             format!("0x{:04x}", record.id)
@@ -344,8 +387,8 @@ fn inspect<F: Read + std::io::Seek>(mut file: cfb::CompoundFile<F>) -> Result<Re
     };
     Ok(Report {
         streams,
-        class_directory: class_directory.map(str::to_owned),
-        scene_stream: scene_stream.into(),
+        class_directory: source.class_directory.map(str::to_owned),
+        scene_stream: source.scene_stream.into(),
         scene_records: records.len(),
         scene_nodes,
         scene_classes,

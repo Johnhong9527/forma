@@ -5,10 +5,14 @@
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
+//!   forma convert-max <file.max> --out <file.glb> --unit <m|cm|mm|um|in|ft>
+//!   forma verify-glb [--json] <file.glb>
 //!   forma inspect-max [--json] <file.max>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
+mod glb_verify;
+mod max_geometry;
 mod max_inspect;
 
 use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
@@ -32,6 +36,8 @@ fn print_help() {
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
+           forma convert-max <file.max> --out <file.glb> --unit <m|cm|mm|um|in|ft>\n\
+           forma verify-glb [--json] <file.glb>\n\
            forma inspect-max [--json] <file.max>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
@@ -74,30 +80,44 @@ fn main() {
             println!("forma {VERSION}");
             return;
         }
-        "inspect-max" => {
+        "convert-max" => {
+            if let Err(err) = max_geometry::command(&args[1..]) {
+                eprintln!("ERR: {err}");
+                process::exit(1);
+            }
+            return;
+        }
+        command @ ("inspect-max" | "verify-glb") => {
+            let file_type = if command == "inspect-max" { "max" } else { "glb" };
+            let usage = format!("forma {command} [--json] <file.{file_type}>");
             let mut path = None;
             let mut json = false;
             for arg in &args[1..] {
                 match arg.as_str() {
                     "--json" => json = true,
                     "-h" | "--help" => {
-                        println!("Usage: forma inspect-max [--json] <file.max>");
+                        println!("Usage: {usage}");
                         return;
                     }
                     other if !other.starts_with('-') && path.is_none() => {
                         path = Some(PathBuf::from(other));
                     }
                     _ => {
-                        eprintln!("ERR: usage: forma inspect-max [--json] <file.max>");
+                        eprintln!("ERR: usage: {usage}");
                         process::exit(2);
                     }
                 }
             }
             let Some(path) = path else {
-                eprintln!("ERR: usage: forma inspect-max [--json] <file.max>");
+                eprintln!("ERR: usage: {usage}");
                 process::exit(2);
             };
-            if let Err(err) = max_inspect::run(&path, json) {
+            let result = if command == "inspect-max" {
+                max_inspect::run(&path, json)
+            } else {
+                glb_verify::run(&path, json)
+            };
+            if let Err(err) = result {
                 eprintln!("ERR: {err}");
                 process::exit(1);
             }

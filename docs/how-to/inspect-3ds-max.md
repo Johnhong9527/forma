@@ -71,13 +71,16 @@ gizmos and region-limited deformation are unsupported. See the
 for the modifier axes.
 
 Loft can reconstruct a preview sweep for an open single-segment path and
-one closed section at the path start, using the saved path transform, a
-neutral deformation setup and the observed capped skin settings. The
-converter transports a section frame along the path and reports the result
-as a preview. Multiple sections, non-neutral deformation curves and
-non-default placement adjustments are unsupported.
-See [Autodesk's Loft reference](https://help.autodesk.com/cloudhelp/2027/ENU/3DSMax-Modeling/files/creating_geometry/compound_objects/GUID-4CCA4890-83E8-41C6-9FFB-0A3959194CCA.html)
-for native Loft behavior.
+one or more closed sections. It uses the saved section references, path
+transform and cap switches. Multiple sections must have corresponding
+knots with the same winding. The converter samples the cubic by estimated
+arc length, keeps the saved section positions and blends between their
+corresponding vertices. It transports the section frame along the path.
+Native 3ds Max tessellation and smoothing have not been verified for these
+previews. Non-neutral deformation curves, multiple contours per section,
+and non-default placement adjustments are unsupported.
+See [Autodesk's Loft path parameters](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Modeling/files/GUID-74A4B251-31F6-4661-8107-F925A3C4D859.htm)
+for the placement modes.
 
 Nested derived-object records are read as one modifier stack, preserving
 the saved order and each wrapper's local contexts. Missing contexts in one

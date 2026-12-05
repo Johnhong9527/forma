@@ -25,22 +25,26 @@ inside individual plugin records. An empty asset list may occur for such a
 scene even when it uses textures and external assets.
 
 
-## Convert an Extrude mesh to GLB
+## Convert supported MAX geometry to GLB
 
 ```sh
 target/release/forma convert-max part.max --out part.glb --unit mm
 target/release/forma verify-glb --json part.glb
 ```
 
-The native prototype converts a single closed legacy Line or SplineShape
-profile per object, followed by the legacy Extrude modifier. It reads
-supported saved position, TCB rotation, scale and parent transforms, then
-bakes those transforms into named meshes. The export retains the group
-names and generates sides, segments, caps and basic Extrude UVs.
-Choose the MAX scene's source unit explicitly.
+The native converter reads stored Editable Mesh triangles and their primary
+texture channel. It also reconstructs a single closed Line or SplineShape
+profile per object, including legacy split knot records, and builds profiles
+from saved Rectangle and Circle parameters. Extrude adds sides, segments,
+caps and basic texture coordinates. Rounded and circular outlines are
+tessellated for preview.
+
+Supported saved position, XYZ/Euler and TCB rotation, scale and parent
+transforms are baked into named meshes. Choose the source unit explicitly.
 
 Unsupported objects and modifiers produce warnings. The converter can
 return a partial preview and reports how many mesh nodes were exported.
+Editable Mesh smoothing groups are reported and currently use flat shading.
 Legacy planar and box UVW Maps above Extrude can override the generated
 texture coordinates on map channel 1. The converter uses the saved modifier
 context, gizmo transform, alignment, tiling and flips. Unsupported

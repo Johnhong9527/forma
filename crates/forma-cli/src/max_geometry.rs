@@ -1,4 +1,4 @@
-//! Experimental native conversion for the legacy closed spline + Extrude stack.
+//! Native conversion for supported MAX mesh records and legacy Extrude stacks.
 
 use crate::{
     glb_verify,
@@ -23,6 +23,12 @@ struct Scene<'a> {
 impl Scene<'_> {
     fn guid(&self, record: &Chunk<'_>) -> Option<u64> {
         self.classes.get(usize::from(record.id))?.guid
+    }
+
+    fn class_name(&self, record: &Chunk<'_>) -> &str {
+        self.classes
+            .get(usize::from(record.id))
+            .map_or("unknown class", |class| class.name.as_str())
     }
 
     fn get(&self, index: u32) -> Result<&Chunk<'_>, String> {
@@ -223,6 +229,59 @@ fn node_transform(scene: &Scene<'_>, parts: &[Chunk<'_>]) -> Result<Transform, S
     prs_transform(scene, prs)
 }
 
+fn xyz_values(scene: &Scene<'_>, parts: &[Chunk<'_>]) -> Result<[f64; 3], String> {
+    let refs = references(parts)?;
+    let [x, y, z, ..] = refs.as_slice() else {
+        return Err("Incomplete MAX XYZ controller".into());
+    };
+    let component = |index: u32| -> Result<f64, String> {
+        let controller = scene.get(index)?;
+        if scene.guid(controller) != Some(0x2007) {
+            return Err("Unsupported MAX XYZ component controller".into());
+        }
+        let parts = fields(controller)?;
+        let cached = if let Some(data) = value(&parts, 0x2501) {
+            data
+        } else {
+            let nested = value(&parts, 0x7127).ok_or("Missing MAX float value")?;
+            value(&chunks(nested)?, 0x2501).ok_or("Missing nested MAX float value")?
+        };
+        floats(cached)?
+            .first()
+            .copied()
+            .ok_or_else(|| "Missing MAX float value".into())
+    };
+    Ok([component(*x)?, component(*y)?, component(*z)?])
+}
+
+fn euler_rotation(scene: &Scene<'_>, parts: &[Chunk<'_>]) -> Result<Transform, String> {
+    const ORDERS: [[usize; 3]; 9] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 2, 0],
+        [1, 0, 2],
+        [2, 0, 1],
+        [2, 1, 0],
+        [0, 1, 0],
+        [1, 2, 1],
+        [2, 0, 2],
+    ];
+    let order = value(parts, 0x1003).and_then(word).unwrap_or(0) as usize;
+    let axes = ORDERS.get(order).ok_or("Unsupported MAX Euler order")?;
+    let mut rotation = Transform::IDENTITY;
+    for (&axis, angle) in axes.iter().zip(xyz_values(scene, parts)?) {
+        let mut next = [0.0; 4];
+        next[axis] = (angle * 0.5).sin();
+        next[3] = (angle * 0.5).cos();
+        rotation = Transform::from(Trs {
+            rotation: next,
+            ..Trs::IDENTITY
+        })
+        .compose(rotation);
+    }
+    Ok(rotation)
+}
+
 fn prs_transform(scene: &Scene<'_>, index: u32) -> Result<Transform, String> {
     let prs = scene.get(index)?;
     if scene.guid(prs) != Some(0x2005) {
@@ -232,22 +291,35 @@ fn prs_transform(scene: &Scene<'_>, index: u32) -> Result<Transform, String> {
     let [position, rotation, scale, ..] = refs.as_slice() else {
         return Err("Incomplete MAX PRS references".into());
     };
-    let mut placement = Transform::from(quaternion(
-        &control_values(scene, *rotation, &[0x442313], &[0x2504])?,
-        true,
-    )?);
-    placement.translation = point(&control_values(
-        scene,
-        *position,
-        &[0x2008, 0x442312],
-        &[0x2503],
-    )?)?;
-    Ok(placement.compose(Transform::scale(&control_values(
-        scene,
-        *scale,
-        &[0x2010, 0x442315, 0x2004],
-        &[0x2505, 0x2501],
-    )?)?))
+    let mut placement = if scene.guid(scene.get(*rotation)?) == Some(0x2012) {
+        euler_rotation(scene, &fields(scene.get(*rotation)?)?)?
+    } else {
+        Transform::from(quaternion(
+            &control_values(scene, *rotation, &[0x442313], &[0x2504])?,
+            true,
+        )?)
+    };
+    placement.translation = if scene.guid(scene.get(*position)?) == Some(0xffee238a118f7e02) {
+        point(&xyz_values(scene, &fields(scene.get(*position)?)?)?)?
+    } else {
+        point(&control_values(
+            scene,
+            *position,
+            &[0x2008, 0x442312],
+            &[0x2503],
+        )?)?
+    };
+    let scale_values = if scene.guid(scene.get(*scale)?) == Some(0xfeee238b118f7c01) {
+        xyz_values(scene, &fields(scene.get(*scale)?)?)?.to_vec()
+    } else {
+        control_values(
+            scene,
+            *scale,
+            &[0x2010, 0x442315, 0x2004],
+            &[0x2505, 0x2501],
+        )?
+    };
+    Ok(placement.compose(Transform::scale(&scale_values)?))
 }
 
 fn pivot(parts: &[Chunk<'_>]) -> Result<Transform, String> {
@@ -299,31 +371,48 @@ fn profile(record: &Chunk<'_>) -> Result<Vec<Knot>, String> {
             return Err("Deeply nested MAX spline".into());
         }
         let parts = chunks(payload)?;
-        if let Some(data) = value(&parts, 0x290a) {
+        let packed = value(&parts, 0x290a);
+        let separate = value(&parts, 0x2908).zip(value(&parts, 0x290c));
+        if packed.is_some() || separate.is_some() {
             let count = value(&parts, 0x2900)
                 .and_then(word)
                 .ok_or("Missing knot count")? as usize;
             if found.is_some()
                 || value(&parts, 0x290d).and_then(word) != Some(1)
-                || count < 3
-                || count.checked_mul(52) != Some(data.len())
+                || !(3..=20_000).contains(&count)
             {
                 return Err("Expected exactly one closed legacy spline profile".into());
             }
             let mut knots = Vec::with_capacity(count);
-            for row in data.chunks_exact(52) {
-                let ty = word(row).ok_or("Missing knot type")?;
-                let line = word(&row[4..]).ok_or("Missing segment type")?;
+            let mut push_knot = |metadata: &[u8], coords: &[u8]| -> Result<(), String> {
+                let ty = word(metadata).ok_or("Missing knot type")?;
+                let line = word(&metadata[4..]).ok_or("Missing segment type")?;
                 if ty > 3 || line > 1 {
                     return Err("Unknown MAX spline knot or segment type".into());
                 }
-                let xyz = floats(&row[12..48])?;
+                let xyz = floats(coords)?;
                 knots.push(Knot {
                     point: point(&xyz)?,
                     incoming: point(&xyz[3..])?,
                     outgoing: point(&xyz[6..])?,
                     linear: line == 1,
                 });
+                Ok(())
+            };
+            match (packed, separate) {
+                (Some(data), _) if data.len() == count * 52 => {
+                    for row in data.chunks_exact(52) {
+                        push_knot(&row[..12], &row[12..48])?;
+                    }
+                }
+                (None, Some((metadata, coords)))
+                    if metadata.len() == count * 12 && coords.len() == count * 36 =>
+                {
+                    for (kind, xyz) in metadata.chunks_exact(12).zip(coords.chunks_exact(36)) {
+                        push_knot(kind, xyz)?;
+                    }
+                }
+                _ => return Err("Unsupported MAX spline knot layout".into()),
             }
             found = Some(knots);
         } else {
@@ -372,6 +461,63 @@ fn sampled(knots: &[Knot]) -> Vec<Vec3> {
         contour.pop();
     }
     contour
+}
+
+fn procedural_profile(
+    scene: &Scene<'_>,
+    record: &Chunk<'_>,
+    kind: u64,
+) -> Result<Vec<Vec3>, String> {
+    let parts = fields(record)?;
+    let params = scene.get(node_reference(&parts, 1)?.ok_or("Missing MAX shape parameters")?)?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported MAX shape parameter block".into());
+    }
+    let slots = inline_parameters::<3>(params)?;
+    let dimension = |index: usize| {
+        slots[index]
+            .map(|bits| f64::from(f32::from_bits(bits)))
+            .filter(|size| size.is_finite())
+            .ok_or("Missing or animated MAX shape dimension")
+    };
+    let length = dimension(0)?;
+    if length <= 0.0 {
+        return Err("Non-positive MAX shape dimension".into());
+    }
+    if kind == 0x1999 {
+        let points = (0..48).map(|index| {
+            let angle = f64::from(index) * std::f64::consts::TAU / 48.0;
+            Vec3::new(angle.cos() * length, angle.sin() * length, 0.0)
+        });
+        return Ok(points.collect());
+    }
+    let [x, y] = [dimension(1)? / 2.0, length / 2.0];
+    if x <= 0.0 {
+        return Err("Non-positive MAX rectangle width".into());
+    }
+    let radius = dimension(2)?.clamp(0.0, x.min(y));
+    let corners = [(x, y), (-x, y), (-x, -y), (x, -y)];
+    if radius == 0.0 {
+        return Ok(corners.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec());
+    }
+    let mut outline = Vec::new();
+    for (corner, (x, y)) in corners.into_iter().enumerate() {
+        let center = Vec3::new(x - x.signum() * radius, y - y.signum() * radius, 0.0);
+        for step in 0..=12 {
+            let angle = (corner as f64 + f64::from(step) / 12.0) * std::f64::consts::FRAC_PI_2;
+            let point = center + Vec3::new(angle.cos(), angle.sin(), 0.0) * radius;
+            if outline
+                .last()
+                .is_none_or(|last: &Vec3| (*last - point).len_sq() > 1e-16)
+            {
+                outline.push(point);
+            }
+        }
+    }
+    if (outline[0] - outline[outline.len() - 1]).len_sq() <= 1e-16 {
+        outline.pop();
+    }
+    Ok(outline)
 }
 
 struct Extrude {
@@ -701,6 +847,132 @@ impl UvwMap {
     }
 }
 
+fn counted_rows(data: &[u8], width: usize) -> Result<&[u8], String> {
+    let count = word(data).ok_or("Missing MAX mesh record count")? as usize;
+    let rows = &data[4..];
+    if count.checked_mul(width) != Some(rows.len()) {
+        return Err("MAX mesh record count does not match payload".into());
+    }
+    Ok(rows)
+}
+
+fn mesh_indices(row: &[u8]) -> [usize; 3] {
+    [0, 4, 8].map(|offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize)
+}
+
+fn mesh_points(data: &[u8]) -> Result<Vec<Vec3>, String> {
+    counted_rows(data, 12)?
+        .chunks_exact(12)
+        .map(|row| {
+            let [x, y, z] = [0, 4, 8].map(|offset| {
+                f64::from(f32::from_le_bytes(
+                    row[offset..offset + 4].try_into().unwrap(),
+                ))
+            });
+            if [x, y, z].iter().all(|value| value.is_finite()) {
+                Ok(Vec3::new(x, y, z))
+            } else {
+                Err("Non-finite MAX mesh point".into())
+            }
+        })
+        .collect()
+}
+
+fn editable_mesh_uvs(
+    parts: &[Chunk<'_>],
+    face_count: usize,
+) -> Result<Option<(Vec<Vec3>, Vec<[usize; 3]>)>, String> {
+    let mut coords = value(parts, 0x0916);
+    let mut faces = value(parts, 0x0918);
+    let mut numbered = false;
+    let mut channel = None;
+    for part in parts {
+        match part.id {
+            0x0959 => channel = word(part.payload),
+            0x2394 if channel == Some(1) => {
+                numbered = true;
+                coords = Some(part.payload);
+                faces = None;
+            }
+            0x2396 if channel == Some(1) => faces = Some(part.payload),
+            _ => {}
+        }
+    }
+    match (coords, faces) {
+        (None, None) => Ok(None),
+        (Some(coords), Some(faces)) => {
+            let vertices = mesh_points(coords)?;
+            let rows = if !numbered && faces.len() == face_count * 12 {
+                faces
+            } else {
+                counted_rows(faces, 12)?
+            };
+            let indices: Vec<_> = rows.chunks_exact(12).map(mesh_indices).collect();
+            if indices.len() != face_count || indices.iter().flatten().any(|&i| i >= vertices.len())
+            {
+                return Err("MAX texture faces do not match the mesh".into());
+            }
+            Ok(Some((vertices, indices)))
+        }
+        _ => Err("Incomplete MAX texture channel 1".into()),
+    }
+}
+
+fn editable_mesh(record: &Chunk<'_>, name: &str) -> Result<PolyMesh, String> {
+    let wrapper = fields(record)?;
+    let geometry = value(&wrapper, 0x08fe).ok_or("Missing Editable Mesh geometry")?;
+    let parts = chunks(geometry)?;
+    decode_editable_mesh(&parts, name)
+}
+
+fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, String> {
+    let points = mesh_points(value(parts, 0x0914).ok_or("Missing Editable Mesh vertices")?)?;
+    let faces = counted_rows(
+        value(parts, 0x0912).ok_or("Missing Editable Mesh faces")?,
+        20,
+    )?;
+    let uv = match editable_mesh_uvs(parts, faces.len() / 20) {
+        Ok(uv) => uv,
+        Err(error) => {
+            eprintln!("WARNING: {name}: stored UVs skipped: {error}");
+            None
+        }
+    };
+    let vertex_count = points.len();
+    let mut mesh = PolyMesh::new();
+    mesh.verts = points;
+    let mut skipped = 0;
+    let mut smooth = false;
+    for (index, row) in faces.chunks_exact(20).enumerate() {
+        let [a, b, c] = mesh_indices(row);
+        if a >= vertex_count || b >= vertex_count || c >= vertex_count || a == b || b == c || c == a
+        {
+            skipped += 1;
+            continue;
+        }
+        let face = mesh.add_face(vec![a, b, c], 0, None);
+        smooth |= row[12..16] != [0; 4];
+        if let Some((vertices, indices)) = &uv {
+            mesh.faces[face].uvs = indices[index]
+                .map(|i| {
+                    let vertex = vertices[i];
+                    [vertex.x as f32, (1.0 - vertex.y) as f32]
+                })
+                .to_vec();
+        }
+    }
+    if mesh.faces.is_empty() {
+        return Err("Editable Mesh has no valid triangles".into());
+    }
+    if skipped != 0 {
+        eprintln!("WARNING: {name}: skipped {skipped} invalid Editable Mesh triangles");
+    }
+    if smooth {
+        eprintln!("WARNING: {name}: Editable Mesh smoothing groups are not restored");
+    }
+    Ok(mesh)
+}
+
 struct Part {
     name: String,
     group: String,
@@ -708,26 +980,6 @@ struct Part {
 }
 
 fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Result<Part, String> {
-    if !matches!(scene.guid(object), Some(0x2032 | 0x2033)) && !matches!(object.id, 0x2032 | 0x2033)
-    {
-        return Err("Object does not have a supported Extrude stack".into());
-    }
-    let object_fields = fields(object)?;
-    let refs = references(&object_fields)?;
-    let (base, stack) = refs.split_last().ok_or("Missing MAX modifier stack")?;
-    let (modifier, upper) = stack.split_last().ok_or("Missing Extrude modifier")?;
-    let modifier = scene.get(*modifier)?;
-    if scene.guid(modifier) != Some(0xa0)
-        || upper.iter().any(|index| {
-            scene.get(*index).ok().and_then(|record| scene.guid(record)) != Some(0xf72b1)
-        })
-    {
-        return Err("Only Extrude followed by optional UVW Map is supported".into());
-    }
-    let base = scene.get(*base)?;
-    if !matches!(scene.guid(base), Some(0x1040 | 0x000a)) {
-        return Err("Expected an editable Line or SplineShape beneath Extrude".into());
-    }
     let name = utf16(value(node, 0x0962).ok_or("MAX mesh node has no name")?)?;
     let chain = parent_chain(scene, node)?;
     let world = chain
@@ -738,7 +990,50 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     let placement = world
         .compose(node_transform(scene, node)?)
         .compose(pivot(node)?);
-    let mut mesh = mesh_for_profile(sampled(&profile(base)?), &extrusion(scene, modifier)?)?;
+
+    let object_fields = fields(object)?;
+    let refs;
+    let (base, stack) = if matches!(scene.guid(object), Some(0x2032 | 0x2033))
+        || matches!(object.id, 0x2032 | 0x2033)
+    {
+        refs = references(&object_fields)?;
+        let (base, stack) = refs.split_last().ok_or("Missing MAX modifier stack")?;
+        (scene.get(*base)?, stack)
+    } else {
+        (object, &[][..])
+    };
+    let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
+        (editable_mesh(base, &name)?, stack)
+    } else {
+        let (modifier, upper) = stack
+            .split_last()
+            .ok_or("Object has no supported mesh or Extrude")?;
+        let modifier = scene.get(*modifier)?;
+        if scene.guid(modifier) != Some(0xa0) {
+            return Err(format!(
+                "Unsupported base modifier {}",
+                scene.class_name(modifier)
+            ));
+        }
+        let contour = match scene.guid(base) {
+            Some(0x1040 | 0x000a) => sampled(&profile(base)?),
+            Some(kind @ (0x1065 | 0x1999)) => procedural_profile(scene, base, kind)?,
+            _ => return Err("Unsupported shape beneath Extrude".into()),
+        };
+        (
+            mesh_for_profile(contour, &extrusion(scene, modifier)?)?,
+            upper,
+        )
+    };
+    for &id in upper {
+        let modifier = scene.get(id)?;
+        if scene.guid(modifier) != Some(0xf72b1) {
+            return Err(format!(
+                "Unsupported modifier {}",
+                scene.class_name(modifier)
+            ));
+        }
+    }
     if !upper.is_empty() {
         let applications: Vec<_> = object_fields
             .iter()
@@ -891,6 +1186,43 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_numbered_editable_mesh_uvs_after_an_invalid_face() {
+        let geometry = |points: [[f32; 3]; 3]| {
+            let mut data = 3u32.to_le_bytes().to_vec();
+            data.extend(points.into_iter().flatten().flat_map(f32::to_le_bytes));
+            data
+        };
+        let vertices = geometry([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let faces: Vec<_> = [2u32, 0, 1, 77, 0, 0, 0, 1, 2, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let channel = 1u32.to_le_bytes();
+        let texture_vertices = geometry([[0.0, 0.25, 0.0], [1.0, 0.5, 0.0], [0.0, 0.75, 0.0]]);
+        let texture_faces: Vec<_> = [2u32, 0, 1, 2, 2, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let parts = [
+            (0x0914, vertices.as_slice()),
+            (0x0912, faces.as_slice()),
+            (0x0959, &channel),
+            (0x2394, texture_vertices.as_slice()),
+            (0x2396, texture_faces.as_slice()),
+        ]
+        .map(|(id, payload)| Chunk {
+            id,
+            payload,
+            is_container: false,
+        });
+        let mesh = decode_editable_mesh(&parts, "fixture").unwrap();
+        assert_eq!(&mesh.faces[0].verts[..], [0, 1, 2]);
+        assert_eq!(mesh.faces[0].uvs, [[0.0, 0.25], [1.0, 0.5], [0.0, 0.75]]);
+        assert_eq!(mesh.faces.len(), 1);
+        assert!(counted_rows(&faces[..faces.len() - 1], 20).is_err());
+    }
 
     #[test]
     fn projects_box_faces_along_their_normals_with_gltf_v_origin() {

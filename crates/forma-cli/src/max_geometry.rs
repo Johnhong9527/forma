@@ -20,7 +20,7 @@ struct Scene<'a> {
     classes: &'a [Class],
 }
 
-impl Scene<'_> {
+impl<'a> Scene<'a> {
     fn guid(&self, record: &Chunk<'_>) -> Option<u64> {
         self.classes.get(usize::from(record.id))?.guid
     }
@@ -31,7 +31,7 @@ impl Scene<'_> {
             .map_or("unknown class", |class| class.name.as_str())
     }
 
-    fn get(&self, index: u32) -> Result<&Chunk<'_>, String> {
+    fn get(&self, index: u32) -> Result<&Chunk<'a>, String> {
         self.records
             .get(index as usize)
             .ok_or_else(|| format!("Missing MAX object reference {index}"))
@@ -1719,6 +1719,52 @@ fn circle_end_shift(delta: &[Chunk<'_>], samples: u32) -> Result<f64, String> {
     Ok(shift)
 }
 
+struct StackModifier<'a> {
+    reference: u32,
+    application: Option<Chunk<'a>>,
+}
+
+fn modifier_stack<'scene, 'data>(
+    scene: &'scene Scene<'data>,
+    mut object: &'scene Chunk<'data>,
+) -> Result<(&'scene Chunk<'data>, Vec<StackModifier<'data>>), String> {
+    let mut stack = Vec::new();
+    let mut visited = Vec::new();
+    while matches!(object.id, 0x2032 | 0x2033)
+        || matches!(
+            scene.guid(object),
+            Some(0x2032 | 0x2033 | 0x405f22f529263a68)
+        )
+    {
+        let parts = fields(object)?;
+        let refs = references(&parts)?;
+        let (&base, modifiers) = refs.split_last().ok_or("Missing MAX modifier stack")?;
+        if visited.len() >= 64 || visited.contains(&base) {
+            return Err("Cyclic or deeply nested MAX modifier stack".into());
+        }
+        visited.push(base);
+
+        // Each wrapper owns its local modifier contexts. A malformed wrapper
+        // cannot shift the positions of valid contexts in another wrapper.
+        let applications: Vec<_> = parts
+            .into_iter()
+            .filter(|field| field.id == 0x2500)
+            .collect();
+        let matching_count = applications.len() == modifiers.len();
+        let mut applications = applications.into_iter();
+        stack.extend(modifiers.iter().map(|&reference| StackModifier {
+            reference,
+            application: if matching_count {
+                applications.next()
+            } else {
+                None
+            },
+        }));
+        object = scene.get(base)?;
+    }
+    Ok((object, stack))
+}
+
 struct Part {
     name: String,
     group: String,
@@ -1737,21 +1783,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .compose(node_transform(scene, node)?)
         .compose(pivot(node)?);
 
-    let object_fields = fields(object)?;
-    let refs;
-    let (base, stack) = if matches!(scene.guid(object), Some(0x2032 | 0x2033))
-        || matches!(object.id, 0x2032 | 0x2033)
-    {
-        refs = references(&object_fields)?;
-        let (base, stack) = refs.split_last().ok_or("Missing MAX modifier stack")?;
-        (scene.get(*base)?, stack)
-    } else {
-        (object, &[][..])
-    };
-    let applications: Vec<_> = object_fields
-        .iter()
-        .filter(|field| field.id == 0x2500)
-        .collect();
+    let (base, stack) = modifier_stack(scene, object)?;
+    let stack = stack.as_slice();
     let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
     } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
@@ -1760,22 +1793,20 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         let (modifier, upper) = stack
             .split_last()
             .ok_or("Object has no supported mesh, Extrude or Bevel")?;
-        let (modifier, upper, edited) = if scene.guid(scene.get(*modifier)?) == Some(0x60) {
+        let (modifier, upper, edited) = if scene.guid(scene.get(modifier.reference)?) == Some(0x60)
+        {
             let (shape_modifier, rest) = upper
                 .split_last()
                 .ok_or("Edit Spline has no following Extrude or Bevel")?;
-            if applications.len() != stack.len() {
-                return Err("Missing Edit Spline modifier context".into());
-            }
-            (
-                *shape_modifier,
-                rest,
-                Some(edited_profiles(applications[upper.len()])?),
-            )
+            let application = modifier
+                .application
+                .as_ref()
+                .ok_or("Missing Edit Spline modifier context")?;
+            (shape_modifier, rest, Some(edited_profiles(application)?))
         } else {
-            (*modifier, upper, None)
+            (modifier, upper, None)
         };
-        let modifier = scene.get(modifier)?;
+        let modifier = scene.get(modifier.reference)?;
         let modifier_type = scene.guid(modifier);
         if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017)) {
             return Err(format!(
@@ -1791,13 +1822,14 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         let mut samples = 48;
         let mut upper = upper;
         if let Some(settings) = &mut extrude {
-            if edited.is_none()
-                && scene.guid(base) == Some(0x1999)
-                && applications.len() == stack.len()
-            {
+            if edited.is_none() && scene.guid(base) == Some(0x1999) {
                 if let Some((edit, rest)) = upper.split_last() {
-                    if scene.guid(scene.get(*edit)?) == Some(0x50) {
-                        samples = circle_end_edit(scene, base, applications[rest.len()], settings)?;
+                    if scene.guid(scene.get(edit.reference)?) == Some(0x50) {
+                        let application = edit
+                            .application
+                            .as_ref()
+                            .ok_or("Missing Edit Mesh modifier context")?;
+                        samples = circle_end_edit(scene, base, application, settings)?;
                         upper = rest;
                     }
                 }
@@ -1823,8 +1855,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         };
         (mesh, upper)
     };
-    for &id in upper {
-        let modifier = scene.get(id)?;
+    for entry in upper {
+        let modifier = scene.get(entry.reference)?;
         if scene.guid(modifier) != Some(0xf72b1) {
             return Err(format!(
                 "Unsupported modifier {}",
@@ -1832,17 +1864,16 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
             ));
         }
     }
-    if !upper.is_empty() {
-        if applications.len() == stack.len() {
-            for (index, id) in upper.iter().enumerate().rev() {
-                let result = UvwMap::read(scene, scene.get(*id)?, applications[index])
-                    .and_then(|mapping| mapping.apply(&mut mesh));
-                if let Err(error) = result {
-                    eprintln!("WARNING: {name}: UVW Map skipped: {error}");
-                }
-            }
-        } else {
-            eprintln!("WARNING: {name}: UVW Map skipped: missing matching modifier contexts");
+    for entry in upper.iter().rev() {
+        let modifier = scene.get(entry.reference)?;
+        let result = entry
+            .application
+            .as_ref()
+            .ok_or_else(|| "missing matching modifier context".to_string())
+            .and_then(|application| UvwMap::read(scene, modifier, application))
+            .and_then(|mapping| mapping.apply(&mut mesh));
+        if let Err(error) = result {
+            eprintln!("WARNING: {name}: UVW Map skipped: {error}");
         }
     }
     let [a, b, c] = placement.linear;
@@ -1980,6 +2011,64 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_modifier_contexts_stay_with_their_own_wrappers() {
+        let wrap = |references: [u32; 3], contexts: &[u8]| {
+            let mut bytes = 0x2034u16.to_le_bytes().to_vec();
+            bytes.extend(18u32.to_le_bytes());
+            bytes.extend(references.into_iter().flat_map(u32::to_le_bytes));
+            for &context in contexts {
+                bytes.extend(0x2500u16.to_le_bytes());
+                bytes.extend(0x8000_0007u32.to_le_bytes());
+                bytes.push(context);
+            }
+            bytes
+        };
+        let outer = wrap([3, 4, 1], &[11, 12]);
+        let inner = wrap([5, 6, 2], &[21, 22]);
+        let missing = wrap([5, 6, 2], &[21]);
+        let cycle = wrap([5, 6, 0], &[]);
+        let mut scene = Scene {
+            records: vec![
+                Chunk {
+                    id: 0x2032,
+                    payload: &outer,
+                    is_container: true,
+                },
+                Chunk {
+                    id: 0x2033,
+                    payload: &inner,
+                    is_container: true,
+                },
+                Chunk {
+                    id: 0x1999,
+                    payload: &[],
+                    is_container: true,
+                },
+            ],
+            classes: &[],
+        };
+        let read = |scene: &Scene<'_>| {
+            let (base, stack) = modifier_stack(scene, &scene.records[0]).unwrap();
+            assert_eq!(base.id, 0x1999);
+            stack
+                .into_iter()
+                .map(|entry| (entry.reference, entry.application.map(|app| app.payload[0])))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(&scene),
+            [(3, Some(11)), (4, Some(12)), (5, Some(21)), (6, Some(22))]
+        );
+        scene.records[1].payload = &missing;
+        assert_eq!(
+            read(&scene),
+            [(3, Some(11)), (4, Some(12)), (5, None), (6, None)]
+        );
+        scene.records[1].payload = &cycle;
+        assert!(modifier_stack(&scene, &scene.records[0]).is_err());
+    }
 
     #[test]
     fn accepts_a_uniform_end_shift_and_rejects_partial_or_repeated_moves() {

@@ -60,6 +60,10 @@ The generated UVs are suitable for basic previews. See the
 [Autodesk Bevel modifier reference](https://help.autodesk.com/cloudhelp/2023/ENU/3DSMax-Modifiers/files/GUID-B6EE1235-A845-4092-8488-ECC2513A12BC.htm)
 for the level behavior.
 
+Nested derived-object records are read as one modifier stack, preserving
+the saved order and each wrapper's local contexts. Missing contexts in one
+wrapper do not change the associations in another.
+
 Supported saved position, XYZ/Euler and TCB rotation, scale and parent
 transforms are baked into named meshes. Choose the source unit explicitly.
 

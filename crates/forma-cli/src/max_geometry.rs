@@ -367,8 +367,28 @@ fn profiles(payload: &[u8]) -> Result<Vec<Vec<Knot>>, String> {
     spline_profiles(payload, true)
 }
 
+struct SplineContour {
+    knots: Vec<Knot>,
+    closed: bool,
+}
+
 fn spline_profiles(payload: &[u8], closed: bool) -> Result<Vec<Vec<Knot>>, String> {
-    let min_knots = if closed { 3 } else { 2 };
+    spline_contours(payload)?
+        .into_iter()
+        .map(|contour| {
+            if contour.closed != closed {
+                return Err(if closed {
+                    "Unsupported open MAX spline for this modifier".into()
+                } else {
+                    "Unsupported closed MAX Loft path".into()
+                });
+            }
+            Ok(contour.knots)
+        })
+        .collect()
+}
+
+fn spline_contours(payload: &[u8]) -> Result<Vec<SplineContour>, String> {
     let mut queue = vec![(payload, 0)];
     let mut found = Vec::new();
     let mut total_knots = 0;
@@ -383,11 +403,15 @@ fn spline_profiles(payload: &[u8], closed: bool) -> Result<Vec<Vec<Knot>>, Strin
             let count = value(&parts, 0x2900)
                 .and_then(word)
                 .ok_or("Missing knot count")? as usize;
-            if found.len() >= 64
-                || value(&parts, 0x290d).and_then(word) != Some(u32::from(closed))
-                || !(min_knots..=20_000).contains(&count)
-            {
-                return Err("Unexpected MAX spline closure or knot count".into());
+            let closed = match value(&parts, 0x290d) {
+                Some([0, 0, 0, 0]) => false,
+                Some([1, 0, 0, 0]) => true,
+                _ => return Err("Invalid MAX spline closure flag".into()),
+            };
+            // A closed Bézier with two knots can enclose an area: each of
+            // its two arcs has independent handles. Validate after sampling.
+            if !(2..=20_000).contains(&count) {
+                return Err("Invalid MAX spline knot count".into());
             }
             total_knots += count;
             if total_knots > 20_000 {
@@ -424,7 +448,7 @@ fn spline_profiles(payload: &[u8], closed: bool) -> Result<Vec<Vec<Knot>>, Strin
                 }
                 _ => return Err("Unsupported MAX spline knot layout".into()),
             }
-            found.push(knots);
+            found.push(SplineContour { knots, closed });
         } else {
             queue.extend(
                 parts
@@ -442,14 +466,13 @@ fn spline_profiles(payload: &[u8], closed: bool) -> Result<Vec<Vec<Knot>>, Strin
     }
 }
 
-fn edited_profiles(application: &Chunk<'_>) -> Result<Vec<Vec<Knot>>, String> {
+fn edited_spline_cache<'a>(application: &Chunk<'a>) -> Result<&'a [u8], String> {
     let app = fields(application)?;
     let local = chunks(value(&app, 0x2512).ok_or("Missing Edit Spline local data")?)?;
     let shape = chunks(value(&local, 0x1000).ok_or("Missing Edit Spline shape context")?)?;
     // This is the saved output shape. The adjacent 0x1030 stores edit-local
     // data and may describe a different number of vertices.
-    let cache = value(&shape, 0x1040).ok_or("Missing Edit Spline output cache")?;
-    profiles(cache)
+    value(&shape, 0x1040).ok_or_else(|| "Missing Edit Spline output cache".into())
 }
 
 fn monotone_collinear_segment(delta: Vec3, right: Vec3, left: Vec3) -> bool {
@@ -481,8 +504,12 @@ fn monotone_collinear_segment(delta: Vec3, right: Vec3, left: Vec3) -> bool {
 }
 
 fn sampled(knots: &[Knot]) -> Vec<Vec3> {
+    sample_spline(knots, true)
+}
+
+fn sample_spline(knots: &[Knot], closed: bool) -> Vec<Vec3> {
     let mut contour = Vec::new();
-    for index in 0..knots.len() {
+    for index in 0..knots.len() - usize::from(!closed) {
         let a = knots[index];
         let b = knots[(index + 1) % knots.len()];
         let delta = b.point - a.point;
@@ -503,8 +530,11 @@ fn sampled(knots: &[Knot]) -> Vec<Vec3> {
             }
         }
     }
+    if !closed {
+        contour.push(knots[knots.len() - 1].point);
+    }
     contour.dedup_by(|left, right| (*left - *right).len_sq() <= 1e-16);
-    if contour.len() > 1 && (contour[0] - contour[contour.len() - 1]).len_sq() <= 1e-16 {
+    if closed && contour.len() > 1 && (contour[0] - contour[contour.len() - 1]).len_sq() <= 1e-16 {
         contour.pop();
     }
     contour
@@ -724,6 +754,79 @@ fn mesh_for_profiles(loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<PolyMe
     }
     let layout = classify_profiles(&loops)?;
     build_profile_mesh(loops, layout, settings, None)
+}
+
+fn extrude_splines(contours: Vec<SplineContour>, settings: &Extrude) -> Result<PolyMesh, String> {
+    let mut closed = Vec::new();
+    let mut open = Vec::new();
+    let mut points = 0;
+    for contour in contours {
+        let outline = sample_spline(&contour.knots, contour.closed);
+        points += outline.len();
+        if points > 20_000 || points * settings.segments > 500_000 {
+            return Err("MAX spline exceeds the mesh budget".into());
+        }
+        if contour.closed {
+            closed.push(outline);
+        } else if outline.len() >= 2 {
+            open.push(outline);
+        } else {
+            return Err("Degenerate open MAX spline".into());
+        }
+    }
+
+    let mut mesh = if closed.is_empty() {
+        PolyMesh::new()
+    } else {
+        mesh_for_profiles(closed, settings)?
+    };
+    for line in open {
+        extrude_open_spline(&mut mesh, &line, settings);
+    }
+    Ok(mesh)
+}
+
+fn extrude_open_spline(mesh: &mut PolyMesh, line: &[Vec3], settings: &Extrude) {
+    let base = mesh.verts.len();
+    let width = line.len();
+    let mut distances = vec![0.0];
+    for edge in line.windows(2) {
+        distances.push(distances[distances.len() - 1] + (edge[1] - edge[0]).len());
+    }
+    let length = distances[width - 1];
+    for ring in 0..=settings.segments {
+        let offset = Vec3::new(
+            0.0,
+            0.0,
+            settings.amount * ring as f64 / settings.segments as f64,
+        );
+        for &point in line {
+            mesh.add_vert(point + offset);
+        }
+    }
+    for ring in 0..settings.segments {
+        let start = base + ring * width;
+        let v0 = ring as f32 / settings.segments as f32;
+        let v1 = (ring + 1) as f32 / settings.segments as f32;
+        // Consecutive vertices form a strip. The closing edge and both
+        // end caps are meaningful only for contours explicitly marked closed.
+        for (i, distances) in distances.windows(2).enumerate() {
+            let low = start + i;
+            let high = low + width;
+            let mut indices = vec![low, low + 1, high + 1, high];
+            let u0 = (distances[0] / length) as f32;
+            let u1 = (distances[1] / length) as f32;
+            let mut uv = vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            if settings.amount < 0.0 {
+                indices.reverse();
+                uv.reverse();
+            }
+            let face = mesh.add_face(indices, 0, None);
+            if settings.uv {
+                mesh.faces[face].uvs = uv;
+            }
+        }
+    }
 }
 
 fn build_profile_mesh(
@@ -2137,7 +2240,7 @@ fn loft_section(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<(Vec<Knot>, Tra
             .application
             .as_ref()
             .ok_or("Missing Loft section Edit Spline context")?;
-        let profiles = edited_profiles(local)?;
+        let profiles = profiles(edited_spline_cache(local)?)?;
         if profiles.len() != 1 {
             return Err("Unsupported MAX Loft section with multiple contours".into());
         }
@@ -2198,6 +2301,161 @@ fn loft_section(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<(Vec<Knot>, Tra
         placement = transform.compose(placement);
     }
     Ok((knots, placement))
+}
+
+const SWEEP: u64 = 0x1f88220f25ebc866;
+
+fn sweep_bar(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    path_payload: &[u8],
+) -> Result<PolyMesh, String> {
+    let parts = fields(modifier)?;
+    let parameters =
+        scene.get(node_reference(&parts, 0)?.ok_or("Missing MAX Sweep parameters")?)?;
+    if scene.guid(parameters) != Some(0x82) {
+        return Err("Unsupported MAX Sweep parameter block".into());
+    }
+    let mut values = [None; 22];
+    for entry in fields(parameters)? {
+        let [
+            lo,
+            hi,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            0x40 | 0xc0,
+            a,
+            b,
+            c,
+            d,
+        ] = entry.payload
+        else {
+            continue;
+        };
+        if entry.id != 0x100e {
+            continue;
+        }
+        let slot = usize::from(u16::from_le_bytes([*lo, *hi]));
+        let Some(value) = values.get_mut(slot) else {
+            continue;
+        };
+        if value
+            .replace(u32::from_le_bytes([*a, *b, *c, *d]))
+            .is_some()
+        {
+            return Err("Duplicate MAX Sweep parameter".into());
+        }
+    }
+    // In this layout the built-in Bar is zero-based index 1 and is a
+    // Rectangle saved in reference slot 3. Slot 4 of the parameters selects
+    // a custom section instead.
+    if values[3] != Some(1)
+        || [4, 5, 6, 7, 8, 9, 13, 16, 20]
+            .iter()
+            .any(|&i| values[i] != Some(0))
+    {
+        return Err("Unsupported MAX Sweep section or placement options".into());
+    }
+    let profile = scene.get(node_reference(&parts, 3)?.ok_or("Missing MAX Sweep Bar section")?)?;
+    if scene.guid(profile) != Some(0x1065) {
+        return Err("Unsupported MAX Sweep section class".into());
+    }
+    let mut section = procedural_profile(scene, profile, 0x1065, 48)?;
+    let pivot = values[17].ok_or("Missing MAX Sweep pivot alignment")?;
+    if let 0..=8 = pivot {
+        let min_x = section.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = section
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_y = section.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let max_y = section
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let shift = Vec3::new(
+            [min_x, (min_x + max_x) * 0.5, max_x][(pivot / 3) as usize],
+            [max_y, (min_y + max_y) * 0.5, min_y][(pivot % 3) as usize],
+            0.0,
+        );
+        for vertex in &mut section {
+            *vertex = *vertex - shift;
+        }
+    }
+    let paths = spline_contours(path_payload)?;
+    let [path] = paths.as_slice() else {
+        return Err("Unsupported MAX Sweep with multiple paths".into());
+    };
+    if path.closed {
+        return Err("Unsupported closed MAX Sweep path".into());
+    }
+    let path = sample_spline(&path.knots, false);
+    sweep_planar_bar(section, &path)
+}
+
+fn sweep_planar_bar(section: Vec<Vec3>, path: &[Vec3]) -> Result<PolyMesh, String> {
+    let Some(origin) = path.first() else {
+        return Err("Missing MAX Sweep path".into());
+    };
+    if path.len() < 2
+        || path.windows(2).any(|edge| {
+            let d = edge[1] - edge[0];
+            d.len_sq() <= 1e-16 || (edge[1].z - origin.z).abs() > 1e-5 * d.len().max(1.0)
+        })
+    {
+        return Err("Unsupported nonplanar or degenerate MAX Sweep path".into());
+    }
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let normals: Vec<_> = path
+        .windows(2)
+        .map(|edge| up.cross(edge[1] - edge[0]).normalized())
+        .collect();
+    let steps = path.len() - 1;
+    let mut mesh = mesh_for_profiles(
+        vec![section],
+        &Extrude {
+            amount: 1.0,
+            segments: steps,
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        },
+    )?;
+    let width = mesh.verts.len() / (steps + 1);
+    let profile = mesh.verts[..width].to_vec();
+    for (i, (ring, &center)) in mesh.verts.chunks_exact_mut(width).zip(path).enumerate() {
+        let incoming = normals[i.saturating_sub(1)];
+        let outgoing = normals[i.min(steps - 1)];
+        let denominator = 1.0 + incoming.dot(outgoing);
+        if denominator <= 0.125 {
+            return Err("Unsupported sharp MAX Sweep joint".into());
+        }
+        let miter = (incoming + outgoing) / denominator;
+        for (vertex, p) in ring.iter_mut().zip(&profile) {
+            *vertex = center + miter * p.x + up * p.y;
+        }
+    }
+    let rings = mesh.verts.chunks_exact(width);
+    for ((a, b), edge) in rings.clone().zip(rings.skip(1)).zip(path.windows(2)) {
+        let tangent = (edge[1] - edge[0]).normalized();
+        if a.iter()
+            .zip(b)
+            .any(|(&start, &end)| (end - start).dot(tangent) <= 1e-8)
+        {
+            return Err("Overlapping MAX Sweep joint".into());
+        }
+    }
+    Ok(mesh)
 }
 
 fn transport_axis(old_tangent: Vec3, tangent: Vec3, axis: Vec3) -> Option<Vec3> {
@@ -2592,13 +2850,17 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 .application
                 .as_ref()
                 .ok_or("Missing Edit Spline modifier context")?;
-            (shape_modifier, rest, Some(edited_profiles(application)?))
+            (
+                shape_modifier,
+                rest,
+                Some(edited_spline_cache(application)?),
+            )
         } else {
             (modifier, upper, None)
         };
         let modifier = scene.get(modifier.reference)?;
         let modifier_type = scene.guid(modifier);
-        if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017)) {
+        if !matches!(modifier_type, Some(0xa0 | 0x7f9e00001017 | SWEEP)) {
             return Err(format!(
                 "Unsupported base modifier {}",
                 scene.class_name(modifier)
@@ -2625,23 +2887,33 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 }
             }
         }
-        let outlines = if let Some(edited) = edited {
-            edited.iter().map(|knots| sampled(knots)).collect()
+        let spline = edited
+            .or_else(|| matches!(scene.guid(base), Some(0x1040 | 0x000a)).then_some(base.payload));
+        let mesh = if modifier_type == Some(SWEEP) {
+            let path = spline.ok_or("Unsupported MAX Sweep path shape")?;
+            sweep_bar(scene, modifier, path)?
         } else {
-            match scene.guid(base) {
-                Some(0x1040 | 0x000a) => profiles(base.payload)?
-                    .iter()
-                    .map(|knots| sampled(knots))
-                    .collect(),
-                Some(kind @ (0x1065 | 0x1999)) => {
-                    vec![procedural_profile(scene, base, kind, samples)?]
+            match (extrude, spline) {
+                (Some(settings), Some(payload)) => {
+                    extrude_splines(spline_contours(payload)?, &settings)?
                 }
-                _ => return Err("Unsupported shape beneath Extrude or Bevel".into()),
+                (settings, spline) => {
+                    let outlines = if let Some(payload) = spline {
+                        profiles(payload)?
+                            .iter()
+                            .map(|knots| sampled(knots))
+                            .collect()
+                    } else if let Some(kind @ (0x1065 | 0x1999)) = scene.guid(base) {
+                        vec![procedural_profile(scene, base, kind, samples)?]
+                    } else {
+                        return Err("Unsupported shape beneath Extrude or Bevel".into());
+                    };
+                    match settings {
+                        Some(settings) => mesh_for_profiles(outlines, &settings)?,
+                        None => mesh_for_bevel(outlines, &bevel_settings(scene, modifier)?)?,
+                    }
+                }
             }
-        };
-        let mesh = match extrude {
-            Some(settings) => mesh_for_profiles(outlines, &settings)?,
-            None => mesh_for_bevel(outlines, &bevel_settings(scene, modifier)?)?,
         };
         (mesh, upper)
     };
@@ -3338,6 +3610,129 @@ mod tests {
         }
         settings.levels[1].1 = -5.0;
         assert!(mesh_for_bevel(vec![points], &settings).is_err());
+    }
+
+    #[test]
+    fn sweep_bar_preserves_width_through_a_corner_and_rejects_folds() {
+        let p = Vec3::new;
+        let section = vec![
+            p(-1.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 2.0, 0.0),
+            p(-1.0, 2.0, 0.0),
+        ];
+        let path = [Vec3::ZERO, p(5.0, 0.0, 0.0), p(5.0, 5.0, 0.0)];
+        let mesh = sweep_planar_bar(section.clone(), &path).unwrap();
+        assert_eq!(mesh.faces.len(), 12);
+        assert_eq!(mesh.verts[4], p(6.0, -1.0, 0.0));
+        assert_eq!(mesh.verts[5], p(4.0, 1.0, 0.0));
+        assert_eq!(mesh.verts[6], p(4.0, 1.0, 2.0));
+        let tight = [Vec3::ZERO, p(0.5, 0.0, 0.0), p(0.5, 5.0, 0.0)];
+        assert!(sweep_planar_bar(section, &tight).is_err());
+    }
+
+    #[test]
+    fn extrudes_open_strips_and_closed_two_knot_curves_in_one_shape() {
+        let linear = |x, y| {
+            let point = Vec3::new(x, y, 0.0);
+            Knot {
+                point,
+                incoming: point,
+                outgoing: point,
+                linear: true,
+            }
+        };
+        let closed = SplineContour {
+            knots: vec![
+                Knot {
+                    point: Vec3::new(-1.0, 0.0, 0.0),
+                    incoming: Vec3::new(-1.0, -1.0, 0.0),
+                    outgoing: Vec3::new(-1.0, 1.0, 0.0),
+                    linear: false,
+                },
+                Knot {
+                    point: Vec3::new(1.0, 0.0, 0.0),
+                    incoming: Vec3::new(1.0, 1.0, 0.0),
+                    outgoing: Vec3::new(1.0, -1.0, 0.0),
+                    linear: false,
+                },
+            ],
+            closed: true,
+        };
+        let width = sampled(&closed.knots).len();
+        assert_eq!(width, 24);
+        let open = SplineContour {
+            knots: vec![linear(2.0, 0.0), linear(3.0, 0.0), linear(3.0, 2.0)],
+            closed: false,
+        };
+        let mesh = extrude_splines(
+            vec![open, closed],
+            &Extrude {
+                amount: -3.0,
+                segments: 2,
+                cap_start: true,
+                cap_end: true,
+                uv: true,
+            },
+        )
+        .unwrap();
+        let first_open = width * 3;
+        let open_faces = &mesh.faces[2 * width + 2 * (width - 2)..];
+        assert_eq!(open_faces.len(), 4);
+        assert!(open_faces.iter().all(
+            |face| face.verts.len() == 4 && face.verts.iter().all(|&index| index >= first_open)
+        ));
+        assert_eq!(
+            open_faces[0].verts.as_slice(),
+            vec![first_open + 3, first_open + 4, first_open + 1, first_open]
+        );
+        assert_eq!(
+            open_faces[0].uvs,
+            vec![[0.0, 0.5], [1.0 / 3.0, 0.5], [1.0 / 3.0, 0.0], [0.0, 0.0]]
+        );
+        assert_eq!(mesh.verts.last().unwrap().z, -3.0);
+    }
+
+    #[test]
+    fn spline_parser_preserves_explicit_flags_and_more_than_sixty_four_contours() {
+        fn chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+            let mut out = id.to_le_bytes().to_vec();
+            let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+            out.extend(size.to_le_bytes());
+            out.extend(data);
+            out
+        }
+        let mut shape = Vec::new();
+        for index in 0..70_u32 {
+            let mut packed = Vec::new();
+            for x in [index as f32, index as f32 + 0.5] {
+                packed.extend([1_u32, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+                packed.extend(
+                    [x, 0.0, 0.0]
+                        .repeat(3)
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes),
+                );
+                packed.extend([0; 4]);
+            }
+            let contour = [
+                chunk(0x2900, &2_u32.to_le_bytes(), false),
+                chunk(0x290a, &packed, false),
+                chunk(0x290d, &(index % 2).to_le_bytes(), false),
+            ]
+            .concat();
+            shape.extend(chunk(0x2801, &contour, true));
+        }
+        let contours = spline_contours(&shape).unwrap();
+        assert_eq!(contours.len(), 70);
+        for (i, contour) in contours.iter().enumerate() {
+            assert_eq!(contour.closed, i % 2 == 1);
+            assert_eq!(contour.knots[0].point.x, i as f64);
+        }
+        assert!(profiles(&shape).is_err());
+        let last = shape.len();
+        shape[last - 4] = 2;
+        assert!(spline_contours(&shape).is_err());
     }
 
     #[test]

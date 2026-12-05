@@ -35,14 +35,15 @@ target/release/forma verify-glb --json part.glb
 The native converter reads stored Editable Mesh triangles and supported
 Editable Poly and PolyMeshObject polygon records, including their primary
 texture channel. The Editable Poly reader handles packed face records and
-individual face containers. It also reconstructs closed Line or SplineShape profiles,
+individual face containers. It also reconstructs Line or SplineShape profiles,
 including legacy split knot records, and builds profiles from saved
 Rectangle and Circle parameters. When Edit Spline directly precedes Extrude,
 the converter uses the saved output contours when the modifier context has a
 readable cache. Extrude supports disjoint outlines, nested holes and islands,
 and generates sides, segments, caps and basic texture coordinates. Open
-contours, intersecting outlines and missing Edit Spline caches produce
-warnings. Straight spline segments with crossed handles are evaluated as
+contours generate strips with no closing edge or caps. A closed contour
+with two Bézier knots can still form an area when its two arcs differ.
+Intersecting closed outlines and missing Edit Spline caches produce warnings. Straight spline segments with crossed handles are evaluated as
 straight when their cubic derivative stays nonnegative. Rounded and circular
 outlines are tessellated for preview.
 The converter recognizes a move-only Edit Mesh
@@ -77,6 +78,13 @@ All Vertices. Animated control points, custom lattice transforms, edited
 source lattices and zero-thickness bounds remain unsupported. See
 [Autodesk's FFD modifier reference](https://help.autodesk.com/cloudhelp/2022/ENU/3DSMax-Modifiers/files/GUID-1129177A-6B3D-47EB-8636-B6D38BE816F8.htm)
 for these controls.
+
+Sweep previews support the observed built-in rectangular Bar section,
+including its saved dimensions and pivot alignment on a single open planar
+path. Path joints use mitered sections with a fold check. Custom sections,
+nonplanar paths, closed paths, and additional placement options remain
+unsupported. Preview tessellation and normals may differ from 3ds Max.
+See [Autodesk's Sweep modifier reference](https://help.autodesk.com/cloudhelp/2026/ENU/MAXScript-Help/files/3ds-Max-Objects-and-Interfaces/Modifier-MAXWrapper-and/Modifier-and-SpacewarpModifier/Modifiers/Mesh-Editing/GUID-9431F52D-B493-4026-B0C5-DBF5CCF91A82.html).
 
 Loft can reconstruct a preview sweep for an open single-segment path and
 one or more closed sections. It uses the saved section references, path

@@ -30,6 +30,8 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 
 ---
 
+For native 3ds Max file diagnostics, see [Inspect 3ds Max files](docs/how-to/inspect-3ds-max.md).
+
 ## Quickstart
 
 ### Option 1 — Zero-Install via npm (Cross-Platform WASM)

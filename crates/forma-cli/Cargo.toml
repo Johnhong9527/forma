@@ -10,8 +10,12 @@ name = "forma"
 path = "src/main.rs"
 
 [dependencies]
+cfb = "0.10.0"
+flate2 = "1"
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
+ruzstd = "0.7.3"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 
 [lints]

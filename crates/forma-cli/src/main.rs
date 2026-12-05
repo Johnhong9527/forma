@@ -5,8 +5,11 @@
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
+//!   forma inspect-max [--json] <file.max>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
+
+mod max_inspect;
 
 use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
 use forma_lang::{
@@ -29,6 +32,7 @@ fn print_help() {
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
+           forma inspect-max [--json] <file.max>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
            forma --help\n\
@@ -68,6 +72,35 @@ fn main() {
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
             println!("forma {VERSION}");
+            return;
+        }
+        "inspect-max" => {
+            let mut path = None;
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => {
+                        println!("Usage: forma inspect-max [--json] <file.max>");
+                        return;
+                    }
+                    other if !other.starts_with('-') && path.is_none() => {
+                        path = Some(PathBuf::from(other));
+                    }
+                    _ => {
+                        eprintln!("ERR: usage: forma inspect-max [--json] <file.max>");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(path) = path else {
+                eprintln!("ERR: usage: forma inspect-max [--json] <file.max>");
+                process::exit(2);
+            };
+            if let Err(err) = max_inspect::run(&path, json) {
+                eprintln!("ERR: {err}");
+                process::exit(1);
+            }
             return;
         }
         "spec" => {

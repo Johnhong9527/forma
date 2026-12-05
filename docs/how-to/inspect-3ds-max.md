@@ -32,8 +32,10 @@ target/release/forma convert-max part.max --out part.glb --unit mm
 target/release/forma verify-glb --json part.glb
 ```
 
-The native converter reads stored Editable Mesh triangles and their primary
-texture channel. It also reconstructs closed Line or SplineShape profiles,
+The native converter reads stored Editable Mesh triangles and supported
+Editable Poly and PolyMeshObject polygon records, including their primary
+texture channel. The Editable Poly reader handles packed face records and
+individual face containers. It also reconstructs closed Line or SplineShape profiles,
 including legacy split knot records, and builds profiles from saved
 Rectangle and Circle parameters. When Edit Spline directly precedes Extrude,
 the converter uses the saved output contours when the modifier context has a
@@ -51,9 +53,10 @@ transforms are baked into named meshes. Choose the source unit explicitly.
 
 Unsupported objects and modifiers produce warnings. The converter can
 return a partial preview and reports how many mesh nodes were exported.
-Editable Mesh smoothing groups are reported and currently use flat shading.
-Legacy planar and box UVW Maps above Extrude can override the generated
-texture coordinates on map channel 1. The converter uses the saved modifier
+Stored smoothing groups are reported and currently use flat shading.
+Legacy planar, box and cylindrical UVW Maps can override the generated
+texture coordinates on map channel 1. Cylindrical projection handles the
+repeat seam and supports optional planar caps. The converter uses the saved modifier
 context, gizmo transform, alignment, tiling and flips. Unsupported
 projections and animated mapping parameters produce warnings and preserve
 the last computed coordinates. Source materials and textures are skipped.
@@ -73,3 +76,14 @@ indices. Ordinary node instances are counted separately from mesh geometry.
 The verifier does not open URIs, decode texture images or evaluate animations.
 Sparse accessor ranges are checked and sparse index values remain unverified.
 `forma inspect` continues to provide geometry analysis for loaded meshes.
+
+## Format references
+
+- [Autodesk 3ds Max SDK file serialization entry points](https://help.autodesk.com/cloudhelp/2025/ENU/MAXDEV-CPP-API-REF/class_modifier.html)
+- [BlenderMax scene data notes](https://github.com/Tzeentchnet/BlenderMax/blob/e187d36d3c84ac289bea3b48973be94db7553ce8/docs/scene-data.md)
+- [Ryzom Core MAX geometry buffers](https://github.com/ryzom/ryzomcore/blob/core4/nel/tools/3d/pipeline_max/builtin/storage/geom_buffers.cpp)
+
+The SDK describes modifier behavior and serialization hooks. Open-source
+readers document the serialized chunks seen in actual scenes. BlenderMax
+output provides a geometry and UV comparison when its importer supports the
+same face layout or modifier.

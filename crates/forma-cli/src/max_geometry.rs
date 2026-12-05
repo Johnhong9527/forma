@@ -812,6 +812,7 @@ fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<Po
 enum Projection {
     Planar,
     Box,
+    Cylindrical { cap: bool },
 }
 
 struct UvwMap {
@@ -838,6 +839,13 @@ impl UvwMap {
         let slots = inline_parameters::<16>(params)?;
         let projection = match slots[0] {
             Some(0) => Projection::Planar,
+            Some(1) => Projection::Cylindrical {
+                cap: match slots[7] {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => return Err("Unsupported UVW Map cylinder cap flag".into()),
+                },
+            },
             Some(4) => Projection::Box,
             _ => return Err("Unsupported UVW Map projection".into()),
         };
@@ -857,7 +865,12 @@ impl UvwMap {
             _ => return Err("Unsupported UVW Map alignment".into()),
         };
         let icon = Transform {
-            linear: [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+            linear: match projection {
+                Projection::Cylindrical { .. } => {
+                    [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+                }
+                _ => [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
             ..Transform::IDENTITY
         };
         let size = [
@@ -865,7 +878,7 @@ impl UvwMap {
             number(9)?,
             match projection {
                 Projection::Planar => 1.0,
-                Projection::Box => number(11)?,
+                Projection::Box | Projection::Cylindrical { .. } => number(11)?,
             },
         ]
         .map(|dimension| {
@@ -928,7 +941,10 @@ impl UvwMap {
         let mut mapped = Vec::with_capacity(mesh.faces.len());
         for face in &mesh.faces {
             let mut normal = Vec3::new(0.0, 0.0, 0.0);
-            if matches!(self.projection, Projection::Box) {
+            if matches!(
+                self.projection,
+                Projection::Box | Projection::Cylindrical { cap: true }
+            ) {
                 let origin = points[face.verts[0]];
                 for edge in face.verts[1..].windows(2) {
                     normal = normal + (points[edge[0]] - origin).cross(points[edge[1]] - origin);
@@ -936,6 +952,12 @@ impl UvwMap {
             }
             let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
             let mut corners = Vec::with_capacity(face.verts.len());
+            let azimuth = |p: Vec3| p.y.atan2(p.x) / std::f64::consts::TAU;
+            let start_u = if matches!(self.projection, Projection::Cylindrical { .. }) {
+                azimuth(points[face.verts[0]])
+            } else {
+                0.0
+            };
             for &corner in &face.verts {
                 let p = points[corner];
                 let (u, v) = match self.projection {
@@ -943,6 +965,20 @@ impl UvwMap {
                     Projection::Box if x >= y && x >= z => (p.y * normal.x.signum(), p.z),
                     Projection::Box if y >= z => (-p.x * normal.y.signum(), p.z),
                     Projection::Box => (p.x * normal.z.signum(), p.y),
+                    Projection::Cylindrical { cap: true } if z > x.max(y) => {
+                        (p.x * normal.z.signum(), p.y)
+                    }
+                    Projection::Cylindrical { .. } => {
+                        let u = azimuth(p);
+                        let delta = u - start_u;
+                        // Adjacent corners should sample across the repeat boundary.
+                        let unwrap = if delta.abs() > 0.5 {
+                            delta.signum()
+                        } else {
+                            0.0
+                        };
+                        (u - unwrap, p.z)
+                    }
                 };
                 let uv = [u + 0.5, v + 0.5];
                 let [u, v] = [0, 1].map(|axis| {
@@ -982,21 +1018,23 @@ fn mesh_indices(row: &[u8]) -> [usize; 3] {
     [0, 4, 8].map(|offset| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap()) as usize)
 }
 
+fn mesh_point(row: &[u8]) -> Result<Vec3, String> {
+    let [x, y, z] = [0, 4, 8].map(|offset| {
+        f64::from(f32::from_le_bytes(
+            row[offset..offset + 4].try_into().unwrap(),
+        ))
+    });
+    if [x, y, z].iter().all(|value| value.is_finite()) {
+        Ok(Vec3::new(x, y, z))
+    } else {
+        Err("Non-finite MAX mesh point".into())
+    }
+}
+
 fn mesh_points(data: &[u8]) -> Result<Vec<Vec3>, String> {
     counted_rows(data, 12)?
         .chunks_exact(12)
-        .map(|row| {
-            let [x, y, z] = [0, 4, 8].map(|offset| {
-                f64::from(f32::from_le_bytes(
-                    row[offset..offset + 4].try_into().unwrap(),
-                ))
-            });
-            if [x, y, z].iter().all(|value| value.is_finite()) {
-                Ok(Vec3::new(x, y, z))
-            } else {
-                Err("Non-finite MAX mesh point".into())
-            }
-        })
+        .map(mesh_point)
         .collect()
 }
 
@@ -1091,6 +1129,165 @@ fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     }
     if smooth {
         eprintln!("WARNING: {name}: Editable Mesh smoothing groups are not restored");
+    }
+    Ok(mesh)
+}
+
+fn take_poly_data<'a>(source: &mut &'a [u8], size: usize) -> Result<&'a [u8], String> {
+    let (value, rest) = source
+        .split_at_checked(size)
+        .ok_or("Truncated MAX polygon record")?;
+    *source = rest;
+    Ok(value)
+}
+
+fn poly_indices(source: &mut &[u8]) -> Result<Vec<usize>, String> {
+    let count = word(take_poly_data(source, 4)?).ok_or("Missing MAX polygon degree")? as usize;
+    if !(3..=1024).contains(&count) {
+        return Err("Unsupported MAX polygon degree".into());
+    }
+    Ok(take_poly_data(source, count * 4)?
+        .chunks_exact(4)
+        .map(|index| u32::from_le_bytes(index.try_into().unwrap()) as usize)
+        .collect())
+}
+
+fn editable_poly_uvs(
+    parts: &[Chunk<'_>],
+    mesh: &mut PolyMesh,
+    source_degrees: &[usize],
+    kept: &[usize],
+) -> Result<(), String> {
+    let Some(start) = parts
+        .iter()
+        .position(|field| field.id == 0x0124 && word(field.payload) == Some(1))
+    else {
+        return Ok(());
+    };
+    let end = parts[start + 1..]
+        .iter()
+        .position(|field| field.id == 0x0124)
+        .map_or(parts.len(), |next| start + 1 + next);
+    let channel = &parts[start + 1..end];
+    let vertices = mesh_points(value(channel, 0x0128).ok_or("Missing MAX polygon UV points")?)?;
+    let mut faces = value(channel, 0x012b).ok_or("Missing MAX polygon UV indices")?;
+    let mut next_face = 0;
+    for (source_index, &degree) in source_degrees.iter().enumerate() {
+        let indices = poly_indices(&mut faces)?;
+        if indices.len() != degree || indices.iter().any(|&index| index >= vertices.len()) {
+            return Err("MAX polygon UVs do not match mesh corners".into());
+        }
+        if kept.get(next_face) == Some(&source_index) {
+            mesh.faces[next_face].uvs = indices
+                .iter()
+                .map(|&index| {
+                    let point = vertices[index];
+                    [point.x as f32, (1.0 - point.y) as f32]
+                })
+                .collect();
+            next_face += 1;
+        }
+    }
+    if !faces.is_empty() {
+        return Err("Too many MAX polygon UV face records".into());
+    }
+    Ok(())
+}
+
+fn editable_poly(record: &Chunk<'_>, name: &str) -> Result<PolyMesh, String> {
+    let object = fields(record)?;
+    let parts = chunks(value(&object, 0x08fe).ok_or("Missing Editable Poly geometry")?)?;
+    decode_editable_poly(&parts, name)
+}
+
+fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, String> {
+    let vertices = counted_rows(
+        value(parts, 0x0100).ok_or("Missing Editable Poly vertices")?,
+        16,
+    )?;
+    let mut mesh = PolyMesh::new();
+    mesh.verts.reserve(vertices.len() / 16);
+    for row in vertices.chunks_exact(16) {
+        // The word before the coordinates can repeat. Faces use record order.
+        mesh.add_vert(mesh_point(&row[4..])?);
+    }
+    let mut kept = Vec::new();
+    let mut degrees = Vec::new();
+    let mut smoothing = false;
+    let mut add_face = |indices: Vec<usize>, smooth: bool| {
+        let degree = indices.len();
+        if indices.iter().all(|&index| index < mesh.verts.len()) {
+            let mut unique = indices.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            if unique.len() == indices.len() {
+                smoothing |= smooth;
+                kept.push(degrees.len());
+                mesh.add_face(indices, 0, None);
+            }
+        }
+        degrees.push(degree);
+    };
+    if let Some(mut records) = value(parts, 0x011a) {
+        let advertised = word(take_poly_data(&mut records, 4)?)
+            .ok_or("Missing Editable Poly face count")? as usize;
+        if advertised > records.len() / 18 {
+            return Err("Editable Poly face count exceeds its payload".into());
+        }
+        for _ in 0..advertised {
+            let indices = poly_indices(&mut records)?;
+            let flags = u16::from_le_bytes(take_poly_data(&mut records, 2)?.try_into().unwrap());
+            if flags & !0x39 != 0 {
+                return Err(format!("Unsupported Editable Poly face flags {flags:#x}"));
+            }
+            if flags & 1 != 0 {
+                take_poly_data(&mut records, 4)?;
+            }
+            if flags & 8 != 0 {
+                take_poly_data(&mut records, 2)?;
+            }
+            let smooth = flags & 16 != 0 && word(take_poly_data(&mut records, 4)?) != Some(0);
+            if flags & 32 != 0 {
+                take_poly_data(&mut records, (indices.len() - 3) * 8)?;
+            }
+            add_face(indices, smooth);
+        }
+        if !records.is_empty() {
+            return Err("Editable Poly face count does not match its payload".into());
+        }
+    } else {
+        for face in parts
+            .iter()
+            .filter(|field| field.id == 0x0118 && field.is_container)
+        {
+            let corners = fields(face)?;
+            let mut indices =
+                value(&corners, 0x0110).ok_or("Missing Editable Poly face indices")?;
+            let face = poly_indices(&mut indices)?;
+            if !indices.is_empty() {
+                return Err("Unexpected data after Editable Poly face indices".into());
+            }
+            add_face(face, false);
+        }
+    }
+    if mesh.faces.is_empty() {
+        return Err("Editable Poly has no supported polygon records".into());
+    }
+    if let Err(error) = editable_poly_uvs(parts, &mut mesh, &degrees, &kept) {
+        // Preserve geometry but avoid mixing stored UVs with generated fallback.
+        for face in &mut mesh.faces {
+            face.uvs.clear();
+        }
+        eprintln!("WARNING: {name}: stored UVs skipped: {error}");
+    }
+    if degrees.len() != kept.len() {
+        eprintln!(
+            "WARNING: {name}: skipped {} invalid Editable Poly faces",
+            degrees.len() - kept.len()
+        );
+    }
+    if smoothing {
+        eprintln!("WARNING: {name}: Editable Poly smoothing groups are not restored");
     }
     Ok(mesh)
 }
@@ -1219,6 +1416,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .collect();
     let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
+    } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
+        (editable_poly(base, &name)?, stack)
     } else {
         let (modifier, upper) = stack
             .split_last()
@@ -1460,6 +1659,83 @@ mod tests {
         assert!(evaluate([3, 5, 6, 7], [2.0; 4]).is_err());
         assert!(evaluate([7, 5, 6, 7], [2.0; 4]).is_err());
         assert!(evaluate([4, 5, 6, 7], [2.0, 2.0, 2.1, 2.0]).is_err());
+    }
+
+    #[test]
+    fn reads_polygon_faces_and_preserves_primary_uv_corner_order() {
+        let mut vertices = 4u32.to_le_bytes().to_vec();
+        for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            vertices.extend(0u32.to_le_bytes());
+            vertices.extend([x, y, 0.0].into_iter().flat_map(f32::to_le_bytes));
+        }
+        let mut faces: Vec<_> = [1u32, 4, 0, 1, 2, 3]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        faces.extend(0x38u16.to_le_bytes());
+        faces.extend(7u16.to_le_bytes());
+        faces.extend(1u32.to_le_bytes());
+        faces.extend([0; 8]);
+        let channel = 1u32.to_le_bytes();
+        let mut uv_points = 4u32.to_le_bytes().to_vec();
+        for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            uv_points.extend([x, y, 0.0].into_iter().flat_map(f32::to_le_bytes));
+        }
+        let uv_faces: Vec<_> = [4u32, 3, 2, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let records = [
+            (0x0100, vertices.as_slice()),
+            (0x011a, faces.as_slice()),
+            (0x0124, &channel),
+            (0x0128, uv_points.as_slice()),
+            (0x012b, uv_faces.as_slice()),
+        ];
+        let chunks = records.map(|(id, payload)| Chunk {
+            id,
+            payload,
+            is_container: false,
+        });
+        let mesh = decode_editable_poly(&chunks, "fixture").unwrap();
+        assert_eq!(mesh.faces[0].verts.as_slice(), [0, 1, 2, 3]);
+        assert_eq!(
+            mesh.faces[0].uvs,
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        );
+        let mut truncated = chunks;
+        truncated[1].payload = &faces[..faces.len() - 1];
+        assert!(decode_editable_poly(&truncated, "fixture").is_err());
+    }
+
+    #[test]
+    fn wraps_cylindrical_uvs_at_the_seam_and_projects_caps() {
+        let mut mesh = PolyMesh::new();
+        for point in [
+            Vec3::new(-1.0, 0.05, -0.5),
+            Vec3::new(-1.0, -0.05, -0.5),
+            Vec3::new(-1.0, -0.05, 0.5),
+            Vec3::new(-1.0, 0.05, 0.5),
+            Vec3::new(0.25, 0.0, 0.5),
+            Vec3::new(0.0, 0.25, 0.5),
+            Vec3::new(0.0, 0.0, 0.5),
+        ] {
+            mesh.add_vert(point);
+        }
+        mesh.add_face(vec![0, 1, 2, 3], 0, None);
+        mesh.add_face(vec![4, 5, 6], 0, None);
+        UvwMap {
+            projection: Projection::Cylindrical { cap: true },
+            object_to_gizmo: Transform::IDENTITY,
+            tile: [1.0, 1.0],
+            flip: [false, false],
+        }
+        .apply(&mut mesh)
+        .unwrap();
+        let uv = &mesh.faces[0].uvs;
+        assert!((uv[0][0] - uv[1][0]).abs() < 0.02);
+        assert_eq!([uv[0][1], uv[2][1]], [1.0, 0.0]);
+        assert_eq!(mesh.faces[1].uvs, [[0.75, 0.5], [0.5, 0.25], [0.5, 0.5]]);
     }
 
     #[test]

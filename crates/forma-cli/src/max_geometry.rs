@@ -141,6 +141,22 @@ impl Transform {
         }
     }
 
+    fn inverse(self) -> Result<Self, String> {
+        let [a, b, c] = self.linear.map(|[x, y, z]| Vec3::new(x, y, z));
+        let cofactors = [b.cross(c), c.cross(a), a.cross(b)];
+        let determinant = a.dot(cofactors[0]);
+        if !determinant.is_finite() || determinant.abs() < 1e-15 {
+            return Err("Singular MAX transform".into());
+        }
+        let [a, b, c] = cofactors.map(|v| v / determinant);
+        let mut inverse = Self {
+            linear: [[a.x, b.x, c.x], [a.y, b.y, c.y], [a.z, b.z, c.z]],
+            ..Self::IDENTITY
+        };
+        inverse.translation = -inverse.apply(self.translation);
+        Ok(inverse)
+    }
+
     fn scale(values: &[f64]) -> Result<Self, String> {
         let diagonal = point(values)?;
         let mut scale = Self::IDENTITY;
@@ -204,7 +220,11 @@ fn node_transform(scene: &Scene<'_>, parts: &[Chunk<'_>]) -> Result<Transform, S
     let Some(prs) = node_reference(parts, 0)? else {
         return Ok(Transform::IDENTITY);
     };
-    let prs = scene.get(prs)?;
+    prs_transform(scene, prs)
+}
+
+fn prs_transform(scene: &Scene<'_>, index: u32) -> Result<Transform, String> {
+    let prs = scene.get(index)?;
     if scene.guid(prs) != Some(0x2005) {
         return Err("Unsupported MAX position/rotation/scale controller".into());
     }
@@ -362,10 +382,8 @@ struct Extrude {
     uv: bool,
 }
 
-fn extrusion(scene: &Scene<'_>, modifier: &Chunk<'_>) -> Result<Extrude, String> {
-    let refs = references(&fields(modifier)?)?;
-    let params = scene.get(*refs.first().ok_or("Extrude parameter reference missing")?)?;
-    let mut slots = [None; 10];
+fn inline_parameters<const N: usize>(params: &Chunk<'_>) -> Result<[Option<u32>; N], String> {
+    let mut slots = [None; N];
     for child in fields(params)?
         .iter()
         .filter(|child| child.id == 2 && child.is_container)
@@ -380,6 +398,13 @@ fn extrusion(scene: &Scene<'_>, modifier: &Chunk<'_>) -> Result<Extrude, String>
                 .and_then(word);
         }
     }
+    Ok(slots)
+}
+
+fn extrusion(scene: &Scene<'_>, modifier: &Chunk<'_>) -> Result<Extrude, String> {
+    let refs = references(&fields(modifier)?)?;
+    let params = scene.get(*refs.first().ok_or("Extrude parameter reference missing")?)?;
+    let slots = inline_parameters::<10>(params)?;
     let amount = slots[0]
         .map(f32::from_bits)
         .filter(|n| n.is_finite() && n.abs() > 1e-8)
@@ -515,6 +540,167 @@ fn mesh_for_profile(mut contour: Vec<Vec3>, settings: &Extrude) -> Result<PolyMe
     Ok(mesh)
 }
 
+#[derive(Clone, Copy)]
+enum Projection {
+    Planar,
+    Box,
+}
+
+struct UvwMap {
+    projection: Projection,
+    object_to_gizmo: Transform,
+    tile: [f64; 2],
+    flip: [bool; 2],
+}
+
+impl UvwMap {
+    fn read(
+        scene: &Scene<'_>,
+        modifier: &Chunk<'_>,
+        application: &Chunk<'_>,
+    ) -> Result<Self, String> {
+        let refs = references(&fields(modifier)?)?;
+        let [gizmo, params, ..] = refs.as_slice() else {
+            return Err("Missing UVW Map references".into());
+        };
+        let params = scene.get(*params)?;
+        if scene.guid(params) != Some(0x0008) {
+            return Err("Unsupported UVW Map parameter block".into());
+        }
+        let slots = inline_parameters::<16>(params)?;
+        let projection = match slots[0] {
+            Some(0) => Projection::Planar,
+            Some(4) => Projection::Box,
+            _ => return Err("Unsupported UVW Map projection".into()),
+        };
+        if slots[8] != Some(0) {
+            return Err("UVW Map does not target texture channel 1".into());
+        }
+        let number = |slot: usize| {
+            slots[slot]
+                .map(|bits| f64::from(f32::from_bits(bits)))
+                .filter(|value| value.is_finite())
+                .ok_or("Missing or animated UVW Map parameter")
+        };
+        let alignment = match slots[12] {
+            Some(0) => [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            Some(1) => [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            Some(2) => Transform::IDENTITY.linear,
+            _ => return Err("Unsupported UVW Map alignment".into()),
+        };
+        let icon = Transform {
+            linear: [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+            ..Transform::IDENTITY
+        };
+        let size = [
+            number(10)?,
+            number(9)?,
+            match projection {
+                Projection::Planar => 1.0,
+                Projection::Box => number(11)?,
+            },
+        ]
+        .map(|dimension| {
+            if dimension.abs() < 1e-12 {
+                1.0
+            } else {
+                dimension
+            }
+        });
+        let context = match value(&fields(application)?, 0x2510) {
+            None => Transform::IDENTITY,
+            Some(data) => {
+                // Matrix3 serializes rows followed by translation and a state word.
+                if data.len() != 52 {
+                    return Err("Invalid UVW Map context matrix".into());
+                }
+                let matrix = &data[..48];
+                let matrix = floats(matrix)?;
+                Transform {
+                    linear: [
+                        [matrix[0], matrix[3], matrix[6]],
+                        [matrix[1], matrix[4], matrix[7]],
+                        [matrix[2], matrix[5], matrix[8]],
+                    ],
+                    translation: point(&matrix[9..])?,
+                }
+            }
+        };
+        let gizmo = if *gizmo == u32::MAX {
+            Transform::IDENTITY
+        } else {
+            prs_transform(scene, *gizmo)?
+        };
+        let object_to_gizmo = gizmo
+            .compose(icon)
+            .compose(Transform {
+                linear: alignment,
+                ..Transform::IDENTITY
+            })
+            .compose(Transform::scale(&size)?)
+            .inverse()?
+            .compose(context);
+        Ok(Self {
+            projection,
+            object_to_gizmo,
+            tile: [number(1)?, number(2)?],
+            flip: match (slots[4], slots[5]) {
+                (Some(u @ 0..=1), Some(v @ 0..=1)) => [u != 0, v != 0],
+                _ => return Err("Unsupported UVW Map flip flags".into()),
+            },
+        })
+    }
+
+    fn apply(&self, mesh: &mut PolyMesh) -> Result<(), String> {
+        let points: Vec<_> = mesh
+            .verts
+            .iter()
+            .map(|&point| self.object_to_gizmo.apply(point))
+            .collect();
+        let mut mapped = Vec::with_capacity(mesh.faces.len());
+        for face in &mesh.faces {
+            let mut normal = Vec3::new(0.0, 0.0, 0.0);
+            if matches!(self.projection, Projection::Box) {
+                let origin = points[face.verts[0]];
+                for edge in face.verts[1..].windows(2) {
+                    normal = normal + (points[edge[0]] - origin).cross(points[edge[1]] - origin);
+                }
+            }
+            let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+            let mut corners = Vec::with_capacity(face.verts.len());
+            for &corner in &face.verts {
+                let p = points[corner];
+                let (u, v) = match self.projection {
+                    Projection::Planar => (p.x, p.y),
+                    Projection::Box if x >= y && x >= z => (p.y * normal.x.signum(), p.z),
+                    Projection::Box if y >= z => (-p.x * normal.y.signum(), p.z),
+                    Projection::Box => (p.x * normal.z.signum(), p.y),
+                };
+                let uv = [u + 0.5, v + 0.5];
+                let [u, v] = [0, 1].map(|axis| {
+                    let coord = if self.flip[axis] {
+                        1.0 - uv[axis]
+                    } else {
+                        uv[axis]
+                    };
+                    coord * self.tile[axis]
+                });
+                // MAX uses a bottom-left texture origin; GLB uses top-left.
+                let uv = [u as f32, (1.0 - v) as f32];
+                if uv.iter().any(|value| !value.is_finite()) {
+                    return Err("Non-finite projected MAX texture coordinate".into());
+                }
+                corners.push(uv);
+            }
+            mapped.push(corners);
+        }
+        for (face, corners) in mesh.faces.iter_mut().zip(mapped) {
+            face.uvs = corners;
+        }
+        Ok(())
+    }
+}
+
 struct Part {
     name: String,
     group: String,
@@ -526,7 +712,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     {
         return Err("Object does not have a supported Extrude stack".into());
     }
-    let refs = references(&fields(object)?)?;
+    let object_fields = fields(object)?;
+    let refs = references(&object_fields)?;
     let (base, stack) = refs.split_last().ok_or("Missing MAX modifier stack")?;
     let (modifier, upper) = stack.split_last().ok_or("Missing Extrude modifier")?;
     let modifier = scene.get(*modifier)?;
@@ -552,6 +739,23 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .compose(node_transform(scene, node)?)
         .compose(pivot(node)?);
     let mut mesh = mesh_for_profile(sampled(&profile(base)?), &extrusion(scene, modifier)?)?;
+    if !upper.is_empty() {
+        let applications: Vec<_> = object_fields
+            .iter()
+            .filter(|field| field.id == 0x2500)
+            .collect();
+        if applications.len() == stack.len() {
+            for (index, id) in upper.iter().enumerate().rev() {
+                let result = UvwMap::read(scene, scene.get(*id)?, applications[index])
+                    .and_then(|mapping| mapping.apply(&mut mesh));
+                if let Err(error) = result {
+                    eprintln!("WARNING: {name}: UVW Map skipped: {error}");
+                }
+            }
+        } else {
+            eprintln!("WARNING: {name}: UVW Map skipped: missing matching modifier contexts");
+        }
+    }
     let [a, b, c] = placement.linear;
     let [a, b, c] = [
         Vec3::new(a[0], a[1], a[2]),
@@ -576,9 +780,6 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join("/");
-    if !upper.is_empty() {
-        eprintln!("WARNING: {name}: UVW Map skipped; only Extrude UVs were generated");
-    }
     if node_reference(node, 3)?.is_some() {
         eprintln!("WARNING: {name}: source material was not imported");
     }
@@ -690,6 +891,64 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_box_faces_along_their_normals_with_gltf_v_origin() {
+        let mut mesh = PolyMesh::new();
+        for point in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.25, 0.0, 0.0),
+            Vec3::new(0.0, 0.25, 0.0),
+            Vec3::new(0.0, 0.0, 0.25),
+        ] {
+            mesh.add_vert(point);
+        }
+        mesh.add_face(vec![0, 1, 2], 0, None);
+        mesh.add_face(vec![0, 3, 2], 0, None);
+        UvwMap {
+            projection: Projection::Box,
+            object_to_gizmo: Transform::IDENTITY,
+            tile: [2.0, 1.0],
+            flip: [true, false],
+        }
+        .apply(&mut mesh)
+        .unwrap();
+        assert_eq!(mesh.faces[0].uvs, [[1.0, 0.5], [0.5, 0.5], [1.0, 0.25]]);
+        assert_eq!(mesh.faces[1].uvs, [[1.0, 0.5], [1.0, 0.25], [1.5, 0.5]]);
+    }
+
+    #[test]
+    fn projects_planar_uvs_after_gizmo_transform() {
+        let mut mesh = PolyMesh::new();
+        mesh.add_vert(Vec3::new(0.0, 0.0, 0.0));
+        mesh.add_vert(Vec3::new(0.25, 0.0, 1.0));
+        mesh.add_vert(Vec3::new(0.0, 0.25, 2.0));
+        mesh.add_face(vec![0, 1, 2], 0, None);
+        UvwMap {
+            projection: Projection::Planar,
+            object_to_gizmo: Transform {
+                translation: Vec3::new(-0.25, 0.25, 0.0),
+                ..Transform::IDENTITY
+            },
+            tile: [1.0, 2.0],
+            flip: [false, true],
+        }
+        .apply(&mut mesh)
+        .unwrap();
+        assert_eq!(mesh.faces[0].uvs, [[0.25, 0.5], [0.5, 0.5], [0.25, 1.0]]);
+    }
+
+    #[test]
+    fn reverses_affine_gizmo_transform() {
+        let mut transform = Transform {
+            linear: [[0.0, -2.0, 0.0], [3.0, 0.0, 0.0], [1.0, 0.0, 4.0]],
+            ..Transform::IDENTITY
+        };
+        transform.translation = Vec3::new(7.0, 2.0, -5.0);
+        let input = Vec3::new(-2.0, 3.0, 1.25);
+        let restored = transform.inverse().unwrap().apply(transform.apply(input));
+        assert!((restored - input).len() < 1e-12);
+    }
 
     #[test]
     fn extrudes_a_concave_outline_with_caps_and_uvs() {

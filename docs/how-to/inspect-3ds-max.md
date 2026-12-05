@@ -41,8 +41,12 @@ Choose the MAX scene's source unit explicitly.
 
 Unsupported objects and modifiers produce warnings. The converter can
 return a partial preview and reports how many mesh nodes were exported.
-It skips material conversion and UVW Map overrides. The existing .max input
-and an existing output path are preserved.
+Legacy planar and box UVW Maps above Extrude can override the generated
+texture coordinates on map channel 1. The converter uses the saved modifier
+context, gizmo transform, alignment, tiling and flips. Unsupported
+projections and animated mapping parameters produce warnings and preserve
+the last computed coordinates. Source materials and textures are skipped.
+The existing .max input and an existing output path are preserved.
 
 ## Verify an existing GLB
 

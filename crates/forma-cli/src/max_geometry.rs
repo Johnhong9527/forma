@@ -363,9 +363,10 @@ struct Knot {
     linear: bool,
 }
 
-fn profile(record: &Chunk<'_>) -> Result<Vec<Knot>, String> {
-    let mut queue = vec![(record.payload, 0)];
-    let mut found = None;
+fn profiles(payload: &[u8]) -> Result<Vec<Vec<Knot>>, String> {
+    let mut queue = vec![(payload, 0)];
+    let mut found = Vec::new();
+    let mut total_knots = 0;
     while let Some((payload, depth)) = queue.pop() {
         if depth >= 32 {
             return Err("Deeply nested MAX spline".into());
@@ -377,11 +378,15 @@ fn profile(record: &Chunk<'_>) -> Result<Vec<Knot>, String> {
             let count = value(&parts, 0x2900)
                 .and_then(word)
                 .ok_or("Missing knot count")? as usize;
-            if found.is_some()
+            if found.len() >= 64
                 || value(&parts, 0x290d).and_then(word) != Some(1)
                 || !(3..=20_000).contains(&count)
             {
-                return Err("Expected exactly one closed legacy spline profile".into());
+                return Err("Expected a closed MAX spline with a supported knot count".into());
+            }
+            total_knots += count;
+            if total_knots > 20_000 {
+                return Err("MAX shape exceeds the knot budget".into());
             }
             let mut knots = Vec::with_capacity(count);
             let mut push_knot = |metadata: &[u8], coords: &[u8]| -> Result<(), String> {
@@ -414,7 +419,7 @@ fn profile(record: &Chunk<'_>) -> Result<Vec<Knot>, String> {
                 }
                 _ => return Err("Unsupported MAX spline knot layout".into()),
             }
-            found = Some(knots);
+            found.push(knots);
         } else {
             queue.extend(
                 parts
@@ -424,7 +429,22 @@ fn profile(record: &Chunk<'_>) -> Result<Vec<Knot>, String> {
             );
         }
     }
-    found.ok_or_else(|| "No readable legacy spline profile".into())
+    if found.is_empty() {
+        Err("No readable legacy spline profile".into())
+    } else {
+        found.reverse();
+        Ok(found)
+    }
+}
+
+fn edited_profiles(application: &Chunk<'_>) -> Result<Vec<Vec<Knot>>, String> {
+    let app = fields(application)?;
+    let local = chunks(value(&app, 0x2512).ok_or("Missing Edit Spline local data")?)?;
+    let shape = chunks(value(&local, 0x1000).ok_or("Missing Edit Spline shape context")?)?;
+    // This is the saved output shape. The adjacent 0x1030 stores edit-local
+    // data and may describe a different number of vertices.
+    let cache = value(&shape, 0x1040).ok_or("Missing Edit Spline output cache")?;
+    profiles(cache)
 }
 
 fn sampled(knots: &[Knot]) -> Vec<Vec3> {
@@ -571,29 +591,107 @@ fn extrusion(scene: &Scene<'_>, modifier: &Chunk<'_>) -> Result<Extrude, String>
     })
 }
 
-fn mesh_for_profile(mut contour: Vec<Vec3>, settings: &Extrude) -> Result<PolyMesh, String> {
-    let count = contour.len();
-    if !(3..=20_000).contains(&count) || count.saturating_mul(settings.segments) > 500_000 {
-        return Err("MAX spline is degenerate or exceeds the prototype mesh budget".into());
+fn loop_edges(points: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1))
+}
+
+fn inside_loop(point: Vec3, outline: &[Vec3]) -> bool {
+    let mut inside = false;
+    for (a, b) in loop_edges(outline) {
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < a.x + (b.x - a.x) * (point.y - a.y) / (b.y - a.y)
+        {
+            inside = !inside;
+        }
     }
-    let signed: f64 = (0..count)
-        .map(|i| {
-            let a = contour[i];
-            let b = contour[(i + 1) % count];
-            a.x * b.y - a.y * b.x
+    inside
+}
+
+fn edges_meet(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> bool {
+    if a.x.max(b.x) < c.x.min(d.x)
+        || c.x.max(d.x) < a.x.min(b.x)
+        || a.y.max(b.y) < c.y.min(d.y)
+        || c.y.max(d.y) < a.y.min(b.y)
+    {
+        return false;
+    }
+    let side = |a: Vec3, b: Vec3, p: Vec3| (b - a).cross(p - a).z;
+    side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
+}
+
+fn mesh_for_profiles(mut loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<PolyMesh, String> {
+    let count: usize = loops.iter().map(Vec::len).sum();
+    if loops.is_empty()
+        || loops.iter().any(|outline| outline.len() < 3)
+        || count > 20_000
+        || count.saturating_mul(settings.segments) > 500_000
+    {
+        return Err("MAX spline is degenerate or exceeds the mesh budget".into());
+    }
+    let areas: Vec<f64> = loops
+        .iter()
+        .map(|outline| {
+            let origin = outline[0];
+            loop_edges(outline)
+                .map(|(a, b)| (a - origin).cross(b - origin).z)
+                .sum()
         })
-        .sum();
-    if signed.abs() <= 1e-12 {
+        .collect();
+    if areas.iter().any(|area| area.abs() <= 1e-12) {
         return Err("MAX profile has no area".into());
     }
-    if signed < 0.0 {
-        contour.reverse();
+    let mut parents = vec![None; loops.len()];
+    let mut checks = 0;
+    for (i, outline) in loops.iter().enumerate() {
+        for (j, other) in loops[..i].iter().enumerate() {
+            checks += outline.len() * other.len();
+            if checks > 4_000_000 {
+                return Err("MAX spline overlap checks exceed the mesh budget".into());
+            }
+            if loop_edges(outline)
+                .any(|(a, b)| loop_edges(other).any(|(c, d)| edges_meet(a, b, c, d)))
+            {
+                return Err("MAX spline outlines intersect or touch".into());
+            }
+            let (inner, outer) = if areas[i].abs() < areas[j].abs() {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            if inside_loop(loops[inner][0], &loops[outer])
+                && parents[inner]
+                    .is_none_or(|parent: usize| areas[outer].abs() < areas[parent].abs())
+            {
+                parents[inner] = Some(outer);
+            }
+        }
+    }
+    let is_hole: Vec<_> = parents
+        .iter()
+        .map(|parent| {
+            let mut hole = false;
+            let mut ancestor = *parent;
+            while let Some(index) = ancestor {
+                hole = !hole;
+                ancestor = parents[index];
+            }
+            hole
+        })
+        .collect();
+    let mut contour = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(loops.len());
+    for (index, outline) in loops.iter_mut().enumerate() {
+        if (areas[index] < 0.0) != is_hole[index] {
+            outline.reverse();
+        }
+        let start = contour.len();
+        contour.extend(outline.iter().copied());
+        ranges.push(start..contour.len());
     }
     let mut mesh = PolyMesh::new();
-    let mut perimeter = vec![0.0];
-    for i in 0..count {
-        perimeter.push(perimeter[i] + (contour[i] - contour[(i + 1) % count]).len());
-    }
     let add = |mesh: &mut PolyMesh, mut indices: Vec<usize>, mut uv: Vec<[f32; 2]>| {
         if settings.amount < 0.0 {
             indices.reverse();
@@ -616,31 +714,54 @@ fn mesh_for_profile(mut contour: Vec<Vec3>, settings: &Extrude) -> Result<PolyMe
             );
         }
     }
-    for ring in 0..settings.segments {
-        let base = ring * count;
-        let top = base + count;
-        for side in 0..count {
-            let next = (side + 1) % count;
-            let u0 = (perimeter[side] / perimeter[count]) as f32;
-            let u1 = (perimeter[side + 1] / perimeter[count]) as f32;
-            let v0 = ring as f32 / settings.segments as f32;
-            let v1 = (ring + 1) as f32 / settings.segments as f32;
-            add(
-                &mut mesh,
-                vec![base + side, base + next, top + next, top + side],
-                vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
-            );
+    for range in &ranges {
+        let (start, end) = (range.start, range.end);
+        let mut perimeter = vec![0.0];
+        for (a, b) in loop_edges(&contour[range.clone()]) {
+            perimeter.push(perimeter.last().copied().unwrap_or(0.0) + (b - a).len());
+        }
+        let length = perimeter[end - start];
+        for ring in 0..settings.segments {
+            let base = ring * count;
+            let top = base + count;
+            for side in start..end {
+                let next = if side + 1 == end { start } else { side + 1 };
+                let u0 = (perimeter[side - start] / length) as f32;
+                let u1 = (perimeter[side + 1 - start] / length) as f32;
+                let v0 = ring as f32 / settings.segments as f32;
+                let v1 = (ring + 1) as f32 / settings.segments as f32;
+                add(
+                    &mut mesh,
+                    vec![base + side, base + next, top + next, top + side],
+                    vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                );
+            }
         }
     }
     if settings.cap_start || settings.cap_end {
-        let points: Vec<_> = contour
-            .iter()
-            .flat_map(|point| [point.x, point.y])
-            .collect();
-        let triangles = earcutr::earcut(&points, &[], 2)
-            .map_err(|err| format!("Cannot triangulate MAX cap: {err:?}"))?;
-        if triangles.len() != (count - 2) * 3 {
-            return Err("MAX cap has intersecting or degenerate edges".into());
+        let mut triangles = Vec::new();
+        for (outer, range) in ranges.iter().enumerate() {
+            if is_hole[outer] {
+                continue;
+            }
+            let mut points: Vec<_> = range.clone().collect();
+            let mut holes = Vec::new();
+            for (index, parent) in parents.iter().enumerate() {
+                if *parent == Some(outer) {
+                    holes.push(points.len());
+                    points.extend(ranges[index].clone());
+                }
+            }
+            let coords: Vec<_> = points
+                .iter()
+                .flat_map(|&i| [contour[i].x, contour[i].y])
+                .collect();
+            let cap = earcutr::earcut(&coords, &holes, 2)
+                .map_err(|err| format!("Cannot triangulate MAX cap: {err:?}"))?;
+            if cap.len() != (points.len() + 2 * holes.len() - 2) * 3 {
+                return Err("MAX cap has intersecting or degenerate edges".into());
+            }
+            triangles.extend(cap.into_iter().map(|index| points[index]));
         }
         let min_x = contour.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
         let min_y = contour.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
@@ -1102,7 +1223,22 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         let (modifier, upper) = stack
             .split_last()
             .ok_or("Object has no supported mesh or Extrude")?;
-        let modifier = scene.get(*modifier)?;
+        let (modifier, upper, edited) = if scene.guid(scene.get(*modifier)?) == Some(0x60) {
+            let (extrude, rest) = upper
+                .split_last()
+                .ok_or("Edit Spline has no following Extrude")?;
+            if applications.len() != stack.len() {
+                return Err("Missing Edit Spline modifier context".into());
+            }
+            (
+                *extrude,
+                rest,
+                Some(edited_profiles(applications[upper.len()])?),
+            )
+        } else {
+            (*modifier, upper, None)
+        };
+        let modifier = scene.get(modifier)?;
         if scene.guid(modifier) != Some(0xa0) {
             return Err(format!(
                 "Unsupported base modifier {}",
@@ -1112,7 +1248,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         let mut settings = extrusion(scene, modifier)?;
         let mut samples = 48;
         let mut upper = upper;
-        if scene.guid(base) == Some(0x1999) && applications.len() == stack.len() {
+        if edited.is_none() && scene.guid(base) == Some(0x1999) && applications.len() == stack.len()
+        {
             if let Some((edit, rest)) = upper.split_last() {
                 if scene.guid(scene.get(*edit)?) == Some(0x50) {
                     samples =
@@ -1121,12 +1258,21 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 }
             }
         }
-        let contour = match scene.guid(base) {
-            Some(0x1040 | 0x000a) => sampled(&profile(base)?),
-            Some(kind @ (0x1065 | 0x1999)) => procedural_profile(scene, base, kind, samples)?,
-            _ => return Err("Unsupported shape beneath Extrude".into()),
+        let outlines = if let Some(edited) = edited {
+            edited.iter().map(|knots| sampled(knots)).collect()
+        } else {
+            match scene.guid(base) {
+                Some(0x1040 | 0x000a) => profiles(base.payload)?
+                    .iter()
+                    .map(|knots| sampled(knots))
+                    .collect(),
+                Some(kind @ (0x1065 | 0x1999)) => {
+                    vec![procedural_profile(scene, base, kind, samples)?]
+                }
+                _ => return Err("Unsupported shape beneath Extrude".into()),
+            }
         };
-        (mesh_for_profile(contour, &settings)?, upper)
+        (mesh_for_profiles(outlines, &settings)?, upper)
     };
     for &id in upper {
         let modifier = scene.get(id)?;
@@ -1412,6 +1558,53 @@ mod tests {
     }
 
     #[test]
+    fn extrudes_holes_islands_and_disjoint_outlines_without_filling_voids() {
+        let square = |lo: f64, hi: f64| {
+            [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]
+                .map(|(x, y)| Vec3::new(x, y, 0.0))
+                .to_vec()
+        };
+        let settings = Extrude {
+            amount: -2.0,
+            segments: 2,
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        };
+        let mesh = mesh_for_profiles(
+            vec![
+                square(1.0, 5.0),
+                square(0.0, 6.0),
+                square(2.0, 3.0),
+                square(8.0, 9.0),
+            ],
+            &settings,
+        )
+        .unwrap();
+        let area: f64 = mesh
+            .faces
+            .iter()
+            .filter_map(|face| {
+                let [a, b, c] = face.verts.as_slice() else {
+                    return None;
+                };
+                let [a, b, c] = [mesh.verts[*a], mesh.verts[*b], mesh.verts[*c]];
+                (a.z == 0.0 && b.z == 0.0 && c.z == 0.0).then_some((b - a).cross(c - a).z * 0.5)
+            })
+            .sum();
+        assert_eq!(area, 36.0 - 16.0 + 1.0 + 1.0);
+        let mut uses = std::collections::HashMap::new();
+        for face in &mesh.faces {
+            assert_eq!(face.uvs.len(), face.verts.len());
+            for (&a, &b) in face.verts.iter().zip(face.verts.iter().cycle().skip(1)) {
+                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        assert!(uses.values().all(|&uses| uses == 2));
+        assert!(mesh_for_profiles(vec![square(0.0, 3.0), square(2.0, 4.0)], &settings).is_err());
+    }
+
+    #[test]
     fn extrudes_a_concave_outline_with_caps_and_uvs() {
         let points = vec![
             Vec3::new(0.0, 0.0, 0.0),
@@ -1422,8 +1615,8 @@ mod tests {
             Vec3::new(0.0, 2.0, 0.0),
         ];
         for amount in [-2.0, 2.0] {
-            let mesh = mesh_for_profile(
-                points.clone(),
+            let mesh = mesh_for_profiles(
+                vec![points.clone()],
                 &Extrude {
                     amount,
                     segments: 2,

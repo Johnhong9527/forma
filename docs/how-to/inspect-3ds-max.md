@@ -33,11 +33,15 @@ target/release/forma verify-glb --json part.glb
 ```
 
 The native converter reads stored Editable Mesh triangles and their primary
-texture channel. It also reconstructs a single closed Line or SplineShape
-profile per object, including legacy split knot records, and builds profiles
-from saved Rectangle and Circle parameters. Extrude adds sides, segments,
-caps and basic texture coordinates. Rounded and circular outlines are
-tessellated for preview. The converter recognizes a move-only Edit Mesh
+texture channel. It also reconstructs closed Line or SplineShape profiles,
+including legacy split knot records, and builds profiles from saved
+Rectangle and Circle parameters. When Edit Spline directly precedes Extrude,
+the converter uses the saved output contours when the modifier context has a
+readable cache. Extrude supports disjoint outlines, nested holes and islands,
+and generates sides, segments, caps and basic texture coordinates. Open
+contours, intersecting outlines and missing Edit Spline caches produce
+warnings. Rounded and circular outlines are tessellated for preview.
+The converter recognizes a move-only Edit Mesh
 record above a single-segment capped Circle Extrude when the entire end
 ring is shifted along the extrusion axis. Other vertex edits and topology
 changes in this modifier are unsupported.

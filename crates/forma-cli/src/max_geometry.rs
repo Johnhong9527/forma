@@ -447,6 +447,34 @@ fn edited_profiles(application: &Chunk<'_>) -> Result<Vec<Vec<Knot>>, String> {
     profiles(cache)
 }
 
+fn monotone_collinear_segment(delta: Vec3, right: Vec3, left: Vec3) -> bool {
+    let length_squared = delta.len_sq();
+    if length_squared == 0.0 {
+        return right == Vec3::ZERO && left == Vec3::ZERO;
+    }
+    let tolerance = (length_squared * 1e-10).max(1e-10);
+    if delta.cross(right).len_sq() > tolerance || delta.cross(left).len_sq() > tolerance {
+        return false;
+    }
+    let first = delta.dot(right) / length_squared;
+    let second = delta.dot(left) / length_squared;
+    // The derivative (divided by three) is a quadratic Bézier with these
+    // three control values. Crossed handles do not alone imply backtracking.
+    let middle = second - first;
+    let end = 1.0 - second;
+    if first < 0.0 || end < 0.0 {
+        return false;
+    }
+    if middle >= 0.0 {
+        return true;
+    }
+    // With nonnegative endpoints and a negative control value, the minimum
+    // lies inside (0, 1). At that parameter evaluate the derivative stably.
+    let t = (first - middle) / (first - 2.0 * middle + end);
+    let one_minus_t = 1.0 - t;
+    first * one_minus_t * one_minus_t + 2.0 * middle * t * one_minus_t + end * t * t >= 0.0
+}
+
 fn sampled(knots: &[Knot]) -> Vec<Vec3> {
     let mut contour = Vec::new();
     for index in 0..knots.len() {
@@ -455,13 +483,7 @@ fn sampled(knots: &[Knot]) -> Vec<Vec3> {
         let delta = b.point - a.point;
         let right = a.outgoing - a.point;
         let left = b.incoming - a.point;
-        let tolerance = (delta.len_sq() * 1e-10).max(1e-10);
-        let flat = delta.cross(right).len_sq() <= tolerance
-            && delta.cross(left).len_sq() <= tolerance
-            && delta.dot(right) >= 0.0
-            && delta.dot(right) <= delta.dot(left)
-            && delta.dot(left) <= delta.len_sq();
-        if a.linear || flat {
+        if a.linear || monotone_collinear_segment(delta, right, left) {
             contour.push(a.point);
         } else {
             for step in 0..12 {
@@ -2011,6 +2033,36 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spline_sampling_keeps_true_backtracking_but_skips_straight_crossed_handles() {
+        let point = |x| Vec3::new(x, 0.0, 0.0);
+        assert!(monotone_collinear_segment(
+            point(10.0),
+            point(5.7),
+            point(4.3)
+        ));
+        assert!(!monotone_collinear_segment(
+            point(10.0),
+            point(18.0),
+            point(-8.0)
+        ));
+        assert!(!monotone_collinear_segment(
+            point(10.0),
+            Vec3::new(5.7, 0.25, 0.0),
+            point(4.3)
+        ));
+        assert!(!monotone_collinear_segment(
+            Vec3::ZERO,
+            point(1.0),
+            point(-1.0)
+        ));
+        assert!(monotone_collinear_segment(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO
+        ));
+    }
 
     #[test]
     fn nested_modifier_contexts_stay_with_their_own_wrappers() {

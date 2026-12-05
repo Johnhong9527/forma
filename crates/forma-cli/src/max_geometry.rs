@@ -1334,6 +1334,160 @@ fn apply_bend(
     Ok(())
 }
 
+const FFD_2X2X2: u64 = 0x2cd10bd021325596;
+const FFD_3X3X3: u64 = 0x2cd10bd921325596;
+const FFD_4X4X4: u64 = 0x2cd10bd821325596;
+
+fn ffd_basis(size: usize, t: f64) -> [f64; 4] {
+    let u = 1.0 - t;
+    match size {
+        2 => [u, t, 0.0, 0.0],
+        3 => [u * u, 2.0 * u * t, t * t, 0.0],
+        4 => [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t],
+        _ => unreachable!("Unsupported FFD lattice size"),
+    }
+}
+
+fn ffd_lattice_point(points: &[Vec3], size: usize, p: Vec3) -> Vec3 {
+    let wx = ffd_basis(size, p.x);
+    let wy = ffd_basis(size, p.y);
+    let wz = ffd_basis(size, p.z);
+    let mut result = Vec3::ZERO;
+    // The saved lattice varies Z fastest, then Y, then X.
+    for (slab, &x) in points.chunks_exact(size * size).zip(&wx) {
+        for (row, &y) in slab.chunks_exact(size).zip(&wy) {
+            for (&point, &z) in row.iter().zip(&wz) {
+                result = result + point * (x * y * z);
+            }
+        }
+    }
+    result
+}
+
+fn apply_ffd(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+    size: usize,
+) -> Result<(), String> {
+    let parts = fields(modifier)?;
+    let refs = words(value(&parts, 0x2035).ok_or("Missing MAX FFD references")?)?;
+    let [_, 0, lattice, 1, params, 2, controller] = refs.as_slice() else {
+        return Err("Unsupported MAX FFD references".into());
+    };
+    let controller = scene.get(*controller)?;
+    if scene.guid(controller) != Some(0xd9c20ff)
+        || value(&fields(controller)?, 0x2035) != Some(&64_u32.to_le_bytes())
+    {
+        return Err("Unsupported animated MAX FFD control points".into());
+    }
+    let placement = prs_transform(scene, *lattice)?;
+    if placement.linear != Transform::IDENTITY.linear || placement.translation != Vec3::ZERO {
+        return Err("Unsupported non-default MAX FFD lattice transform".into());
+    }
+    let params = scene.get(*params)?;
+    if scene.guid(params) != Some(0x82) {
+        return Err("Unsupported MAX FFD parameter block".into());
+    }
+    let params = fields(params)?;
+    // The two observed ParamBlock2 layouts store the static deformType in
+    // slot 2. Autodesk documents 0 as Only In Volume and 1 as All Vertices.
+    let mut modes = params
+        .iter()
+        .filter(|chunk| matches!(chunk.id, 0x000a | 0x100e) && chunk.payload.starts_with(&[2, 0]));
+    let mode = modes.next().ok_or("Missing MAX FFD deform mode")?;
+    if modes.next().is_some() {
+        return Err("Duplicate MAX FFD deform mode".into());
+    }
+    let mode = match (mode.id, mode.payload) {
+        (0x000a, [2, 0, 1, 0, 0, 0, 0, 0, 0x92, 0, 0x40, a, b, c, d])
+        | (
+            0x100e,
+            [
+                2,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x92,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x40,
+                a,
+                b,
+                c,
+                d,
+            ],
+        ) => u32::from_le_bytes([*a, *b, *c, *d]),
+        _ => return Err("Unsupported or animated MAX FFD deform mode".into()),
+    };
+    if mode > 1 {
+        return Err("Unsupported MAX FFD deform mode".into());
+    }
+    let raw = floats(value(&parts, 0x0200).ok_or("Missing MAX FFD control points")?)?;
+    let offsets = floats(value(&parts, 0x0400).ok_or("Missing MAX FFD source lattice offsets")?)?;
+    let coordinates = 3 * size.pow(3);
+    if raw.len() != coordinates || offsets.len() != coordinates || offsets.iter().any(|&n| n != 0.0)
+    {
+        return Err("Unsupported MAX FFD source lattice or control point count".into());
+    }
+    let points = raw
+        .chunks_exact(3)
+        .map(point)
+        .collect::<Result<Vec<_>, _>>()?;
+    let app = fields(application)?;
+    if value(&app, 0x2512).is_some() {
+        return Err("Unsupported MAX FFD modifier-local data".into());
+    }
+    let context = modifier_context(value(&app, 0x2510).ok_or("Missing MAX FFD context")?)?;
+    let bounds = floats(value(&app, 0x2511).ok_or("Missing MAX FFD bounds")?)?;
+    let [x0, y0, z0, x1, y1, z1] = bounds.as_slice() else {
+        return Err("Invalid MAX FFD bounds".into());
+    };
+    let span = [x1 - x0, y1 - y0, z1 - z0];
+    if span.iter().any(|&length| length <= 1e-9) {
+        return Err("Degenerate MAX FFD bounds".into());
+    }
+    let from_unit = Transform {
+        linear: [
+            [span[0], 0.0, 0.0],
+            [0.0, span[1], 0.0],
+            [0.0, 0.0, span[2]],
+        ],
+        translation: Vec3::new(*x0, *y0, *z0),
+    };
+    let to_object = context.inverse()?.compose(from_unit);
+    let to_unit = to_object.inverse()?;
+    for vertex in &mut mesh.verts {
+        let p = to_unit.apply(*vertex);
+        // Allow round-off at the saved float32 bounds. Never clamp points,
+        // since All Vertices extends the same polynomial outside the box.
+        if mode == 0
+            && [p.x, p.y, p.z]
+                .iter()
+                .any(|x| !(-1e-5..=1.0 + 1e-5).contains(x))
+        {
+            continue;
+        }
+        let position = to_object.apply(ffd_lattice_point(&points, size, p));
+        if ![position.x, position.y, position.z]
+            .iter()
+            .all(|x| x.is_finite())
+        {
+            return Err("MAX FFD produced a non-finite point".into());
+        }
+        *vertex = position;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Projection {
     Planar,
@@ -2501,6 +2655,18 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     .ok_or("Missing MAX Bend modifier context")?;
                 apply_bend(scene, modifier, application, &mut mesh)?;
             }
+            Some(guid @ (FFD_2X2X2 | FFD_3X3X3 | FFD_4X4X4)) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX FFD modifier context")?;
+                let size = match guid {
+                    FFD_2X2X2 => 2,
+                    FFD_3X3X3 => 3,
+                    _ => 4,
+                };
+                apply_ffd(scene, modifier, application, &mut mesh, size)?;
+            }
             Some(0xf72b1) => {
                 let result = entry
                     .application
@@ -2655,6 +2821,31 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffd_lattices_preserve_affine_positions_and_weight_a_moved_corner() {
+        let p = Vec3::new(0.2, 0.6, 0.7);
+        let displacement = Vec3::new(4.0, 2.0, -1.0);
+        for size in 2_usize..=4 {
+            let degree = (size - 1) as i32;
+            let points: Vec<_> = (0..size.pow(3))
+                .map(|i| {
+                    Vec3::new(
+                        (i / (size * size)) as f64 / f64::from(degree),
+                        (i / size % size) as f64 / f64::from(degree),
+                        (i % size) as f64 / f64::from(degree),
+                    )
+                })
+                .collect();
+            assert!((ffd_lattice_point(&points, size, p) - p).len() < 1e-12);
+            let mut points = points;
+            *points.last_mut().unwrap() = Vec3::new(1.0, 1.0, 1.0) + displacement;
+            for p in [p, Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.2, 0.7, -0.3)] {
+                let expected = p + displacement * (p.x * p.y * p.z).powi(degree);
+                assert!((ffd_lattice_point(&points, size, p) - expected).len() < 1e-12);
+            }
+        }
+    }
 
     #[test]
     fn loft_keeps_section_dimensions_along_a_curved_path() {

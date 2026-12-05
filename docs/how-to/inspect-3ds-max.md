@@ -70,6 +70,14 @@ gizmos and region-limited deformation are unsupported. See the
 [Autodesk Bend modifier reference](https://help.autodesk.com/cloudhelp/2019/ENU/3DSMax-MAXScript/files/GUID-8368DDA3-2234-4355-9162-9FBB6A51E07E.htm)
 for the modifier axes.
 
+The static FFD 2x2x2, 3x3x3 and 4x4x4 modifiers use their saved context,
+source bounds and control points in stack order. The preview evaluator
+uses a tensor-product Bernstein lattice and honors Only In Volume and
+All Vertices. Animated control points, custom lattice transforms, edited
+source lattices and zero-thickness bounds remain unsupported. See
+[Autodesk's FFD modifier reference](https://help.autodesk.com/cloudhelp/2022/ENU/3DSMax-Modifiers/files/GUID-1129177A-6B3D-47EB-8636-B6D38BE816F8.htm)
+for these controls.
+
 Loft can reconstruct a preview sweep for an open single-segment path and
 one or more closed sections. It uses the saved section references, path
 transform and cap switches. Multiple sections must have corresponding

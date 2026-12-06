@@ -1963,13 +1963,15 @@ fn apply_bend(
     Ok(())
 }
 
-// Preview evaluator for the observed linear, zero-curve native Taper model.
-// The exact 3ds Max curve, limit and single-effect-axis behavior has not been
-// independently verified, so those cases remain explicit errors.
+// Preview evaluator for the observed linear, zero-curve native Taper model and
+// the narrow observed curved Circle/Extrude case. The exact 3ds Max limit and
+// single-effect-axis behavior has not been independently verified, so those
+// cases remain explicit errors.
 fn apply_taper(
     scene: &Scene<'_>,
     modifier: &Chunk<'_>,
     application: &Chunk<'_>,
+    curved_output: Option<&Chunk<'_>>,
     mesh: &mut PolyMesh,
 ) -> Result<(), String> {
     let refs = references(&fields(modifier)?)?;
@@ -1989,10 +1991,15 @@ fn apply_taper(
             .ok_or_else(|| format!("Missing or animated MAX Taper {name}"))
     };
     let amount = number(0, "amount")?;
-    if number(1, "curve")? != 0.0 {
+    let curve = number(1, "curve")?;
+    let curved = if curve == 1.0 && amount == 0.0 {
+        true
+    } else if curve == 0.0 {
+        false
+    } else {
         return Err("MAX Taper curves are not supported".into());
-    }
-    if amount.abs() < 1e-6 {
+    };
+    if !curved && amount.abs() < 1e-6 {
         return Ok(());
     }
     if slots[2] != Some(2) {
@@ -2024,10 +2031,48 @@ fn apply_taper(
         return Err("Unsupported non-default MAX Taper gizmo or center".into());
     }
     let app = fields(application)?;
-    if value(&app, 0x2512).is_some() {
+    if curved {
+        require_empty_taper_local_data(application, "MAX Taper")?;
+    } else if value(&app, 0x2512).is_some() {
         return Err("Unsupported MAX Taper modifier-local data".into());
     }
     let context = modifier_context(value(&app, 0x2510).ok_or("Missing MAX Taper context")?)?;
+    if curved {
+        let output_application =
+            curved_output.ok_or("Missing MAX Taper curved UVW Map context")?;
+        require_identity_application(application, "MAX Taper")?;
+        require_empty_taper_local_data(output_application, "UVW Map")?;
+        require_identity_application(output_application, "UVW Map")?;
+        let input_bounds = application_bbox(application, "MAX Taper")?;
+        let height = require_curved_taper_input(mesh, input_bounds)?;
+        let to_object = context.inverse()?;
+        for vertex in &mut mesh.verts {
+            let p = context.apply(*vertex);
+            // The observed curve=1, amount=0 ramp scales both lateral axes
+            // while preserving the longitudinal coordinate.
+            let t = p.z / height;
+            let scale = 1.0 + curve * t * (1.0 - t);
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err("MAX Taper produced a nonpositive scale".into());
+            }
+            let position = to_object.apply(Vec3::new(p.x * scale, p.y * scale, p.z));
+            if ![position.x, position.y, position.z]
+                .iter()
+                .all(|value| value.is_finite())
+            {
+                return Err("MAX Taper produced a non-finite point".into());
+            }
+            *vertex = position;
+        }
+        let expected = point_bbox(&mesh.verts).ok_or("Curved MAX Taper output is empty")?;
+        let output_bounds = application_bbox(output_application, "UVW Map")?;
+        if !curved_taper_bbox_close(expected, output_bounds) {
+            return Err(
+                "Curved MAX Taper output bounds do not match the saved UVW Map context".into(),
+            );
+        }
+        return Ok(());
+    }
     let bounds = floats(value(&app, 0x2511).ok_or("Missing MAX Taper bounds")?)?;
     let [_, _, z0, _, _, z1] = bounds.as_slice() else {
         return Err("Invalid MAX Taper bounds".into());
@@ -2055,6 +2100,125 @@ fn apply_taper(
         *vertex = position;
     }
     Ok(())
+}
+
+/// The observed curved Taper is accepted only for the exact top-first
+/// UVW Map -> Taper -> Extrude stack on a procedural Circle. The following
+/// UVW Map application supplies the saved output bounds.
+fn curved_taper_output_application<'a, 'b>(
+    scene: &Scene<'_>,
+    base: &Chunk<'_>,
+    stack: &'b [StackModifier<'a>],
+    entry: &StackModifier<'a>,
+) -> Option<&'b Chunk<'a>> {
+    if scene.guid(base) != Some(0x1999) || stack.len() != 3 {
+        return None;
+    }
+    let guid = |entry: &StackModifier<'a>| {
+        scene
+            .get(entry.reference)
+            .ok()
+            .and_then(|record| scene.guid(record))
+    };
+    if guid(&stack[0]) == Some(UVW_MAP)
+        && guid(&stack[1]) == Some(0x20)
+        && guid(&stack[2]) == Some(EXTRUDE_MODIFIER)
+        && stack[1].reference == entry.reference
+    {
+        stack[0].application.as_ref()
+    } else {
+        None
+    }
+}
+
+fn require_empty_taper_local_data(
+    application: &Chunk<'_>,
+    label: &str,
+) -> Result<(), String> {
+    let app = fields(application)?;
+    if app
+        .iter()
+        .filter(|field| field.id == 0x2512)
+        .any(|field| !field.payload.is_empty())
+    {
+        return Err(format!("Unsupported {label} modifier-local data"));
+    }
+    Ok(())
+}
+
+const CURVED_TAPER_RINGS: usize = 6;
+
+fn curved_taper_bbox_close(actual: [f64; 6], saved: [f64; 6]) -> bool {
+    let span = (saved[3] - saved[0])
+        .abs()
+        .max((saved[4] - saved[1]).abs())
+        .max((saved[5] - saved[2]).abs())
+        .max(1.0);
+    let tolerance = 1e-6 * span;
+    actual
+        .iter()
+        .zip(saved)
+        .all(|(actual, saved)| (actual - saved).abs() <= tolerance)
+}
+
+/// Recognizes the observed five-segment Extrude of a closed positive Circle:
+/// six equidistant rings at Z=0..height with one shared radius.
+fn require_curved_taper_input(mesh: &PolyMesh, bounds: [f64; 6]) -> Result<f64, String> {
+    let [_, _, z0, _, _, z1] = bounds;
+    let height = z1 - z0;
+    if height <= 1e-9 {
+        return Err("Empty MAX Taper bounds".into());
+    }
+    let tolerance = 1e-6 * height.max(1.0);
+    if z0.abs() > tolerance {
+        return Err("Curved MAX Taper input must start at Z=0".into());
+    }
+    let actual = point_bbox(&mesh.verts).ok_or("Curved MAX Taper input is empty")?;
+    if !curved_taper_bbox_close(actual, bounds) {
+        return Err("Curved MAX Taper input bounds do not match the saved context".into());
+    }
+    let ring_size = mesh.verts.len() / CURVED_TAPER_RINGS;
+    if ring_size < 3 || mesh.verts.len() != ring_size * CURVED_TAPER_RINGS {
+        return Err("Curved MAX Taper input must have six closed rings".into());
+    }
+    let step = std::f64::consts::TAU / ring_size as f64;
+    let mut circle_radius: Option<f64> = None;
+    for (ring_index, ring) in mesh.verts.chunks_exact(ring_size).enumerate() {
+        let expected_z = height * ring_index as f64 / (CURVED_TAPER_RINGS - 1) as f64;
+        let z = ring[0].z;
+        if (z - expected_z).abs() > tolerance {
+            return Err("Curved MAX Taper input rings must be equidistant".into());
+        }
+        let mut radius = 0.0;
+        for (index, vertex) in ring.iter().enumerate() {
+            if (vertex.z - z).abs() > tolerance {
+                return Err("Curved MAX Taper input ring is not planar".into());
+            }
+            let current = (vertex.x * vertex.x + vertex.y * vertex.y).sqrt();
+            if current <= tolerance {
+                return Err("Curved MAX Taper input ring is degenerate".into());
+            }
+            if index == 0 {
+                radius = current;
+            } else if (current - radius).abs() > 1e-6 * radius.max(1.0) {
+                return Err("Curved MAX Taper input ring is not a circle".into());
+            }
+            let next = ring[(index + 1) % ring_size];
+            let gap = (next.y.atan2(next.x) - vertex.y.atan2(vertex.x))
+                .rem_euclid(std::f64::consts::TAU);
+            if (gap - step).abs() > 1e-6 {
+                return Err("Curved MAX Taper input circle must be closed and positive".into());
+            }
+        }
+        if let Some(expected_radius) = circle_radius {
+            if (radius - expected_radius).abs() > 1e-6 * expected_radius.max(1.0) {
+                return Err("Curved MAX Taper input rings must share one radius".into());
+            }
+        } else {
+            circle_radius = Some(radius);
+        }
+    }
+    Ok(height)
 }
 
 const FFD_2X2X2: u64 = 0x2cd10bd021325596;
@@ -5066,7 +5230,8 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     .application
                     .as_ref()
                     .ok_or("Missing MAX Taper modifier context")?;
-                apply_taper(scene, modifier, application, &mut mesh)?;
+                let curved_output = curved_taper_output_application(scene, base, stack, entry);
+                apply_taper(scene, modifier, application, curved_output, &mut mesh)?;
             }
             Some(guid @ (FFD_2X2X2 | FFD_3X3X3 | FFD_4X4X4)) => {
                 let application = entry
@@ -5644,7 +5809,13 @@ mod tests {
             let face = mesh.add_face(vec![0, 1, 2], 0, None);
             mesh.faces[face].mat_id = 7;
             mesh.faces[face].uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-            apply_taper(&scene, &scene.records[0], &scene.records[7], &mut mesh)?;
+            apply_taper(
+                &scene,
+                &scene.records[0],
+                &scene.records[7],
+                None,
+                &mut mesh,
+            )?;
             Ok(mesh)
         };
 
@@ -5698,6 +5869,164 @@ mod tests {
         let mut reflected = slots;
         reflected[0] = (-5.0_f32).to_bits();
         assert!(evaluate(reflected, bounds).is_err());
+    }
+
+    #[test]
+    fn taper_curved_circle_matches_interior_rings_and_saved_bounds() {
+        fn chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+            let mut out = id.to_le_bytes().to_vec();
+            let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+            out.extend(size.to_le_bytes());
+            out.extend(data);
+            out
+        }
+        fn pack_words(values: &[u32]) -> Vec<u8> {
+            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        }
+        fn pack_floats(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        }
+        fn parameters(values: [u32; 8]) -> Vec<u8> {
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(slot, value)| {
+                    let parts = [
+                        chunk(3, &(slot as u32).to_le_bytes(), false),
+                        chunk(0x0100, &value.to_le_bytes(), false),
+                    ]
+                    .concat();
+                    chunk(2, &parts, true)
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        }
+        fn application(bounds: Option<&[f32]>, local: Option<&[u8]>) -> Vec<u8> {
+            let mut parts = vec![chunk(
+                0x2510,
+                &pack_floats(&[
+                    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                ]),
+                false,
+            )];
+            if let Some(bounds) = bounds {
+                parts.push(chunk(0x2511, &pack_floats(bounds), false));
+            }
+            if let Some(local) = local {
+                parts.push(chunk(0x2512, local, false));
+            }
+            parts.concat()
+        }
+
+        let input_bounds = [-20.0, -20.0, 0.0, 20.0, 20.0, 30.0];
+        let output_bounds = [-24.8, -24.8, 0.0, 24.8, 24.8, 30.0];
+        let input_payload = application(Some(&input_bounds), Some(&[]));
+        let output_payload = application(Some(&output_bounds), Some(&[]));
+        let payloads = vec![
+            chunk(0x2034, &pack_words(&[1, 2, 3]), false),
+            chunk(0x2034, &pack_words(&[4, 5, 6]), false),
+            chunk(0x2503, &pack_floats(&[0.0, 0.0, 0.0]), false),
+            parameters([0, 1.0_f32.to_bits(), 2, 2, 0, 0, 0, 0]),
+            chunk(0x2503, &pack_floats(&[0.0, 0.0, 0.0]), false),
+            chunk(0x2504, &pack_floats(&[0.0, 0.0, 0.0, 1.0]), false),
+            chunk(0x2505, &pack_floats(&[1.0, 1.0, 1.0]), false),
+            input_payload,
+            output_payload,
+        ];
+        let classes: Vec<Class> = [
+            Some(0x20),
+            Some(0x2005),
+            Some(0x2008),
+            Some(8),
+            Some(0x2008),
+            Some(0x442313),
+            Some(0x2010),
+            Some(0x2500),
+            Some(0x2500),
+        ]
+        .into_iter()
+        .map(|guid| Class {
+            name: String::new(),
+            guid,
+            super_id: None,
+        })
+        .collect();
+        let records: Vec<Chunk<'_>> = payloads
+            .iter()
+            .enumerate()
+            .map(|(id, payload)| Chunk {
+                id: id as u16,
+                payload,
+                is_container: true,
+            })
+            .collect();
+        let scene = Scene {
+            records,
+            classes: &classes,
+        };
+
+        let mut source = PolyMesh::new();
+        for ring in 0..6 {
+            let z = 6.0 * ring as f64;
+            for index in 0..8 {
+                let angle = std::f64::consts::TAU * index as f64 / 8.0;
+                source.add_vert(Vec3::new(20.0 * angle.cos(), 20.0 * angle.sin(), z));
+            }
+        }
+        let apply = |input: &Chunk<'_>, output: Option<&Chunk<'_>>| {
+            let mut mesh = source.clone();
+            apply_taper(&scene, &scene.records[0], input, output, &mut mesh).map(|()| mesh)
+        };
+
+        let tapered = apply(&scene.records[7], Some(&scene.records[8])).unwrap();
+        let expected = [20.0, 23.2, 24.8, 24.8, 23.2, 20.0];
+        for (ring, radius) in tapered.verts.chunks_exact(8).zip(expected) {
+            let z = ring[0].z;
+            for vertex in ring {
+                assert!((vertex.z - z).abs() < 1e-9);
+                let actual = (vertex.x * vertex.x + vertex.y * vertex.y).sqrt();
+                assert!((actual - radius).abs() < 1e-9);
+            }
+        }
+
+        let bad_input_payload =
+            application(Some(&[-21.0, -20.0, 0.0, 21.0, 20.0, 30.0]), None);
+        let bad_input = Chunk {
+            id: 0,
+            payload: &bad_input_payload,
+            is_container: true,
+        };
+        assert!(apply(&bad_input, Some(&scene.records[8])).is_err());
+        let missing_input_payload = application(None, None);
+        let missing_input = Chunk {
+            id: 0,
+            payload: &missing_input_payload,
+            is_container: true,
+        };
+        assert!(apply(&missing_input, Some(&scene.records[8])).is_err());
+        let bad_output_payload =
+            application(Some(&[-25.0, -25.0, 0.0, 25.0, 25.0, 30.0]), None);
+        let bad_output = Chunk {
+            id: 0,
+            payload: &bad_output_payload,
+            is_container: true,
+        };
+        assert!(apply(&scene.records[7], Some(&bad_output)).is_err());
+        let missing_output_payload = application(None, None);
+        let missing_output = Chunk {
+            id: 0,
+            payload: &missing_output_payload,
+            is_container: true,
+        };
+        assert!(apply(&scene.records[7], Some(&missing_output)).is_err());
+        assert!(apply(&scene.records[7], None).is_err());
+        let local_payload = application(Some(&input_bounds), Some(&[1]));
+        let local = Chunk {
+            id: 0,
+            payload: &local_payload,
+            is_container: true,
+        };
+        assert!(apply(&local, Some(&scene.records[8])).is_err());
     }
 
     #[test]

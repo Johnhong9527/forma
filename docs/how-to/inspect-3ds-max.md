@@ -129,10 +129,18 @@ saved modifier context and bounding box, default gizmo and center as Bend.
 The current linear evaluator requires zero curve, no limits, no symmetry,
 primary Z and the combined lateral effect axis. It scales both lateral axes
 by `1 + amount * z / height` using the gizmo-local longitudinal coordinate
-and saved height, and leaves that coordinate unchanged. Nonzero curve,
-limits, symmetry, single effect axes, custom gizmos or centers, nonpositive
-scale factors and animated parameters are rejected. The native 3ds Max Taper
-math has not been independently verified for this preview.
+and saved height, and leaves that coordinate unchanged. Limits, symmetry,
+single effect axes, custom gizmos or centers, nonpositive scale factors and
+animated parameters are rejected. The native 3ds Max Taper math has not been
+independently verified for this preview.
+
+The observed curved Taper variant (amount zero, curve one) is accepted only
+for a procedural Circle with the exact top-first UVW Map -> Taper -> Extrude
+stack. Its saved input and following UVW Map output bounds must match the
+reconstructed six-ring extrusion within a small scale-relative tolerance.
+That variant scales both lateral axes by `1 + curve * t * (1 - t)`, where
+`t = z / height`, and preserves Z. Other curved Taper inputs remain
+unsupported.
 
 The static FFD 2x2x2, 3x3x3 and 4x4x4 modifiers use their saved context,
 source bounds and control points in stack order. The preview evaluator

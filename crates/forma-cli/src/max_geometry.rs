@@ -3666,6 +3666,145 @@ fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> 
     Ok(mesh)
 }
 
+#[path = "max_symmetry.rs"]
+mod max_symmetry;
+
+const SYMMETRY: u64 = 0x0be41a6e2d7e702b;
+
+fn apply_symmetry(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+) -> Result<(), String> {
+    let refs = references(&fields(modifier)?)?;
+    let [parameters, gizmo, u32::MAX] = refs.as_slice() else {
+        return Err("Unsupported MAX Symmetry references".into());
+    };
+    let parameters = scene.get(*parameters)?;
+    let params = fields(parameters)?;
+    if scene.guid(parameters) != Some(0x82)
+        || value(&params, 0x2034) != Some(&u32::MAX.to_le_bytes())
+    {
+        return Err("Unsupported animated MAX Symmetry parameters".into());
+    }
+    let mut settings = [None; 19];
+    for field in params.iter().filter(|field| field.id == 0x100e) {
+        if field.payload == [0x10, 0, 0x11, 0, 0, 0, 4, 0, 0x81, 0, 0, 0, 0, 0, 0x40] {
+            continue;
+        }
+        let [lo, hi, .., 0x40 | 0xc0, a, b, c, d] = field.payload else {
+            return Err("Unsupported MAX Symmetry parameter record".into());
+        };
+        if field.payload.len() != 19 {
+            return Err("Invalid MAX Symmetry parameter size".into());
+        }
+        let slot = u16::from_le_bytes([*lo, *hi]) as usize;
+        let slot = settings
+            .get_mut(slot)
+            .ok_or("Unknown MAX Symmetry parameter")?;
+        if slot.replace(u32::from_le_bytes([*a, *b, *c, *d])).is_some() {
+            return Err("Duplicate MAX Symmetry parameter".into());
+        }
+    }
+    // Current-format planar single-axis X modifiers in the sample set.
+    // Require the observed legacy and axis flags to agree.
+    let [
+        Some(0),
+        Some(1),
+        Some(weld @ 0..=1),
+        Some(threshold),
+        Some(flip @ 0..=1),
+        Some(0),
+        Some(1),
+        Some(0),
+        Some(0),
+        Some(0),
+        Some(0),
+        Some(0),
+        Some(2),
+        Some(0),
+        Some(2),
+        Some(0),
+        None,
+        Some(0),
+        Some(_),
+    ] = settings
+    else {
+        return Err("Unsupported MAX Symmetry axis or mode".into());
+    };
+    let threshold = f32::from_bits(threshold) as f64;
+    let app = fields(application)?;
+    let context =
+        modifier_context(value(&app, 0x2510).ok_or("Missing MAX Symmetry context matrix")?)?;
+    let object_to_gizmo = prs_transform(scene, *gizmo)?.inverse()?.compose(context);
+    mirror_mesh_in_frame(mesh, object_to_gizmo, flip == 0, weld == 1, threshold)
+}
+
+fn mirror_mesh_in_frame(
+    mesh: &mut PolyMesh,
+    object_to_gizmo: Transform,
+    keep_positive: bool,
+    weld: bool,
+    threshold: f64,
+) -> Result<(), String> {
+    let gizmo_to_object = object_to_gizmo.inverse()?;
+    let points: Vec<_> = mesh
+        .verts
+        .iter()
+        .map(|&point| {
+            let p = object_to_gizmo.apply(point);
+            [p.x, p.y, p.z]
+        })
+        .collect();
+    let mut triangles = Vec::new();
+    let mut sources = Vec::new();
+    for (face_index, face) in mesh.faces.iter().enumerate() {
+        let triangulation = mesh.triangulate_face_corners(face_index);
+        if triangulation.is_empty() {
+            return Err("MAX Symmetry could not triangulate an input face".into());
+        }
+        for corners in triangulation {
+            triangles.push(corners.map(|i| face.verts[i]));
+            sources.push((face_index, corners));
+        }
+    }
+    let (points, reflected) =
+        max_symmetry::mirror_triangles(&points, &triangles, 0, keep_positive, weld, threshold)?;
+    if reflected.is_empty() {
+        return Err("MAX Symmetry produced an empty mesh".into());
+    }
+    mesh.verts = points
+        .into_iter()
+        .map(|[x, y, z]| gizmo_to_object.apply(Vec3::new(x, y, z)))
+        .collect();
+    mesh.faces = reflected
+        .into_iter()
+        .map(|result| {
+            let (face_index, corners) = sources[result.source];
+            let mut face = mesh.faces[face_index].clone();
+            face.verts = result.indices.into_iter().collect();
+            if face.uvs.len() == mesh.faces[face_index].verts.len() {
+                let source = corners.map(|i| face.uvs[i]);
+                face.uvs = result
+                    .weights
+                    .into_iter()
+                    .map(|weight| {
+                        [0, 1].map(|axis| {
+                            (0..3)
+                                .map(|i| f64::from(source[i][axis]) * weight[i])
+                                .sum::<f64>() as f32
+                        })
+                    })
+                    .collect();
+            }
+            face
+        })
+        .collect();
+    mesh.compact_unused_verts();
+    Ok(())
+}
+
 fn apply_mesh_placement(mesh: &mut PolyMesh, placement: Transform) -> Result<(), String> {
     let [a, b, c] = placement.linear;
     let [a, b, c] = [
@@ -3838,6 +3977,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         (mesh, upper)
     };
     let mut edited_material = false;
+    let mut used_symmetry = false;
     for entry in upper.iter().rev() {
         let modifier = scene.get(entry.reference)?;
         match scene.guid(modifier) {
@@ -3859,6 +3999,17 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     _ => 4,
                 };
                 apply_ffd(scene, modifier, application, &mut mesh, size)?;
+            }
+            Some(SYMMETRY) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX Symmetry modifier context")?;
+                apply_symmetry(scene, modifier, application, &mut mesh)?;
+                used_symmetry = true;
+            }
+            Some(EDIT_MESH | EDIT_POLY) if used_symmetry => {
+                return Err("Unsupported indexed MAX edits after Symmetry".into());
             }
             Some(EDIT_MESH) => {
                 let application = entry
@@ -4027,6 +4178,38 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symmetry_uses_a_rotated_offset_plane_and_interpolates_corner_uvs() {
+        let v = Vec3::new;
+        let mut mesh = PolyMesh::new();
+        for point in [v(0.0, 1.0, 0.0), v(2.0, 3.0, 0.0), v(0.0, 3.0, 0.0)] {
+            mesh.add_vert(point);
+        }
+        let face = mesh.add_face(vec![0, 1, 2], 0, None);
+        mesh.faces[face].uvs = vec![[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let frame = Transform {
+            linear: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: v(-2.0, 0.0, 0.0),
+        };
+
+        mirror_mesh_in_frame(&mut mesh, frame, true, true, 0.001).unwrap();
+
+        let seam: Vec<_> = mesh
+            .verts
+            .iter()
+            .filter(|point| (point.y - 2.0).abs() < 1e-9)
+            .collect();
+        assert_eq!(seam.len(), 2);
+        for face in &mesh.faces {
+            assert_eq!(face.verts.len(), face.uvs.len());
+            for (&index, &uv) in face.verts.iter().zip(&face.uvs) {
+                if (mesh.verts[index].y - 2.0).abs() < 1e-9 {
+                    assert!((uv[1] - 0.5).abs() < 1e-6);
+                }
+            }
+        }
+    }
 
     #[test]
     fn ffd_lattices_preserve_affine_positions_and_weight_a_moved_corner() {

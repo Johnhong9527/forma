@@ -136,6 +136,13 @@ tilted multi-section profiles are unsupported.
 See [Autodesk's Loft path parameters](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Modeling/files/GUID-74A4B251-31F6-4661-8107-F925A3C4D859.htm)
 for the placement modes.
 
+Planar Symmetry can reconstruct an X-axis preview using the saved gizmo
+and its per-object modifier context. The converter clips and reflects
+surface triangles, shares the generated seam when welding is enabled, and
+interpolates UVs across cut edges. Later edits that rely on native vertex
+or face order require a separate topology comparison. See
+[Autodesk's Symmetry modifier reference](https://help.autodesk.com/cloudhelp/2025/ENU/MAXScript-Help/files/3ds-Max-Objects-and-Interfaces/Modifier-MAXWrapper-and/Modifier-and-SpacewarpModifier/Modifiers/Mesh-Editing/GUID-5084C26B-B37D-415C-9ADC-DC7440DEE9BC.html).
+
 Nested derived-object records are read as one modifier stack, preserving
 the saved order and each wrapper's local contexts. Missing contexts in one
 wrapper do not change the associations in another.

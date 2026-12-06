@@ -550,6 +550,9 @@ fn procedural_profile(
     kind: u64,
     circle_samples: u32,
 ) -> Result<Vec<Vec3>, String> {
+    if kind == NGON {
+        return ngon_profile(scene, record);
+    }
     let parts = fields(record)?;
     let params = scene.get(node_reference(&parts, 1)?.ok_or("Missing MAX shape parameters")?)?;
     if scene.guid(params) != Some(8) {
@@ -600,6 +603,81 @@ fn procedural_profile(
         outline.pop();
     }
     Ok(outline)
+}
+
+/// Reads the known static five-parameter NGon layout. The scribe flag
+/// selects a radius measured to the corners.
+fn ngon_parameters(params: &Chunk<'_>) -> Result<(f64, u32), String> {
+    let parameters = fields(params)?;
+    let [count, version, slots @ ..] = parameters.as_slice() else {
+        return Err("Incomplete MAX NGon parameter block".into());
+    };
+    if count.id != 0x0001
+        || count.is_container
+        || count.payload != 5u32.to_le_bytes()
+        || version.id != 0x0005
+        || version.is_container
+        || version.payload != 2u16.to_le_bytes()
+        || slots.len() != 5
+    {
+        return Err("Unsupported MAX NGon parameter block layout".into());
+    }
+
+    let mut values = [0; 5];
+    for (index, (slot, output)) in slots.iter().zip(&mut values).enumerate() {
+        if slot.id != 0x0002 {
+            return Err("Unsupported MAX NGon parameter record".into());
+        }
+        let parts = fields(slot)?;
+        let (key, scalar) = match (index, parts.as_slice()) {
+            (0 | 1 | 3, [key, marker, scalar])
+                if marker.id == 0x0004 && !marker.is_container && marker.payload.is_empty() =>
+            {
+                (key, scalar)
+            }
+            (2 | 4, [key, scalar]) => (key, scalar),
+            _ => return Err("Unsupported or animated MAX NGon parameter slot".into()),
+        };
+        let scalar_id = if matches!(index, 0 | 3) { 0x0100 } else { 0x0101 };
+        if key.id != 0x0003
+            || key.is_container
+            || key.payload != (index as u32).to_le_bytes()
+            || scalar.id != scalar_id
+            || scalar.is_container
+            || scalar.payload.len() != 4
+        {
+            return Err("Unsupported MAX NGon parameter layout".into());
+        }
+        *output = word(scalar.payload).ok_or("Incomplete MAX NGon parameter value")?;
+    }
+
+    let [radius, sides, circular, corner_radius, scribe] = values;
+    let radius = f32::from_bits(radius);
+    if !radius.is_finite() || radius <= 0.0 || !(3..=100).contains(&sides) {
+        return Err("Unsupported MAX NGon radius or side count".into());
+    }
+    if circular != 0 || f32::from_bits(corner_radius) != 0.0 || scribe != 1 {
+        return Err("Unsupported circular, rounded or circumscribed MAX NGon".into());
+    }
+    Ok((f64::from(radius), sides))
+}
+
+/// Reconstructs the legacy sharp NGon as a centered CCW regular polygon whose
+/// first corner lies on +X. The saved modifier bounds are validated separately
+/// so only known inscribed geometry is accepted.
+fn ngon_profile(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Vec<Vec3>, String> {
+    let parts = fields(record)?;
+    let params = scene.get(node_reference(&parts, 1)?.ok_or("Missing MAX NGon parameters")?)?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported MAX NGon parameter block".into());
+    }
+    let (radius, sides) = ngon_parameters(params)?;
+    Ok((0..sides)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * f64::from(index) / f64::from(sides);
+            Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0)
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy)]
@@ -1983,6 +2061,7 @@ const FFD_2X2X2: u64 = 0x2cd10bd021325596;
 const FFD_3X3X3: u64 = 0x2cd10bd921325596;
 const FFD_4X4X4: u64 = 0x2cd10bd821325596;
 const RECTANGLE: u64 = 0x1065;
+const NGON: u64 = 0x1050;
 const EXTRUDE_MODIFIER: u64 = 0xa0;
 const UVW_MAP: u64 = 0xf72b1;
 // This Unwrap UVW version stores native data that this converter cannot
@@ -2970,6 +3049,50 @@ fn bbox_close(actual: [f64; 6], saved: [f64; 6]) -> bool {
         .iter()
         .zip(saved)
         .all(|(actual, saved)| (actual - saved).abs() <= tolerance)
+}
+
+/// Reads the saved six-float input bounds for a planar shape. Unlike
+/// `application_bbox`, an unextruded NGon legitimately has equal Z limits.
+fn application_planar_bounds(application: &Chunk<'_>, label: &str) -> Result<[f64; 6], String> {
+    let app = fields(application)?;
+    let values = floats(
+        value(&app, 0x2511).ok_or_else(|| format!("Missing {label} bounds"))?,
+    )?;
+    let [x0, y0, z0, x1, y1, z1] = values.as_slice() else {
+        return Err(format!("Invalid {label} bounds"));
+    };
+    if !(x0 < x1 && y0 < y1 && z0 <= z1) {
+        return Err(format!("Invalid {label} bounds"));
+    }
+    Ok([*x0, *y0, *z0, *x1, *y1, *z1])
+}
+
+/// Requires the saved modifier context to be identity and every saved input
+/// bound to agree with the reconstructed regular polygon. Float32 storage is
+/// allowed only a small scale-relative tolerance; a mismatch fails closed.
+fn require_ngon_profile_bounds(
+    application: &Chunk<'_>,
+    profile: &[Vec3],
+    label: &str,
+) -> Result<(), String> {
+    require_identity_application(application, label)?;
+    let saved = application_planar_bounds(application, label)?;
+    let actual = point_bbox(profile).ok_or_else(|| format!("Missing {label} NGon profile"))?;
+    let span = (saved[3] - saved[0])
+        .abs()
+        .max((saved[4] - saved[1]).abs())
+        .max((saved[5] - saved[2]).abs());
+    let tolerance = 1e-6 * span;
+    if actual
+        .iter()
+        .zip(saved)
+        .any(|(actual, saved)| (actual - saved).abs() > tolerance)
+    {
+        return Err(format!(
+            "{label} NGon profile bounds do not match the saved context"
+        ));
+    }
+    Ok(())
 }
 
 /// Reconstructs the observed rectangle -> Edit Spline -> Extrude -> Edit Mesh
@@ -4904,8 +5027,14 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                             .iter()
                             .map(|knots| sampled(knots))
                             .collect()
-                    } else if let Some(kind @ (0x1065 | 0x1999)) = scene.guid(base) {
-                        vec![procedural_profile(scene, base, kind, samples)?]
+                    } else if let Some(kind @ (0x1065 | 0x1999 | NGON)) = scene.guid(base) {
+                        let profile = procedural_profile(scene, base, kind, samples)?;
+                        if kind == NGON {
+                            let application = application
+                                .ok_or("Missing MAX NGon modifier context")?;
+                            require_ngon_profile_bounds(application, &profile, "NGon")?;
+                        }
+                        vec![profile]
                     } else {
                         return Err("Unsupported shape beneath Extrude or Bevel".into());
                     };
@@ -6434,6 +6563,113 @@ mod tests {
         let mut unknown = curved;
         unknown[3] = 2;
         assert!(bevel_from_slots(&unknown).is_err());
+    }
+
+    fn ngon_params_payload(
+        radius: f32,
+        sides: u32,
+        flags: [u32; 3],
+        count: u32,
+        version: u16,
+    ) -> Vec<u8> {
+        let mut payload = max_chunk(0x0001, &count.to_le_bytes(), false);
+        payload.extend(max_chunk(0x0005, &version.to_le_bytes(), false));
+        let values = [radius.to_bits(), sides, flags[0], flags[1], flags[2]];
+        for (slot, value) in values.into_iter().enumerate() {
+            let mut parts = max_chunk(0x0003, &(slot as u32).to_le_bytes(), false);
+            if matches!(slot, 0 | 1 | 3) {
+                parts.extend(max_chunk(0x0004, &[], false));
+            }
+            let tag = if matches!(slot, 0 | 3) { 0x0100 } else { 0x0101 };
+            parts.extend(max_chunk(tag, &value.to_le_bytes(), false));
+            payload.extend(max_chunk(0x0002, &parts, true));
+        }
+        payload
+    }
+
+    fn ngon_application(bounds: [f32; 6], identity: bool) -> Vec<u8> {
+        let mut context = [
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        if !identity {
+            context[0] = 2.0;
+        }
+        max_chunk(
+            0x2500,
+            &[
+                max_chunk(0x2510, &pack_f32(&context), false),
+                max_chunk(0x2511, &pack_f32(&bounds), false),
+            ]
+            .concat(),
+            true,
+        )
+    }
+
+    #[test]
+    fn ngon_profile_matches_inscribed_bounds_and_rejects_malformed_settings() {
+        let classes = [
+            Class {
+                name: "NGon".into(),
+                guid: Some(NGON),
+                super_id: None,
+            },
+            Class {
+                name: "ParamBlock".into(),
+                guid: Some(8),
+                super_id: Some(8),
+            },
+        ];
+        let base = max_chunk(0x2034, &max_pack_words(&[0, 1]), false);
+        let profile_for = |radius: f32, sides: u32, flags: [u32; 3], count: u32, version: u16| {
+            let payloads = [
+                base.clone(),
+                ngon_params_payload(radius, sides, flags, count, version),
+            ];
+            let scene = line_scene(&payloads, &classes);
+            ngon_profile(&scene, &scene.records[0])
+        };
+
+        let profile = profile_for(2.5, 6, [0, 0, 1], 5, 2).unwrap();
+        assert_eq!(profile.len(), 6);
+        let expected_y = 2.5 * (std::f64::consts::PI / 6.0).cos();
+        assert!((profile[0].x - 2.5).abs() < 1e-12 && profile[0].y.abs() < 1e-12);
+        let bounds = point_bbox(&profile).unwrap();
+        assert!((bounds[0] + 2.5).abs() < 1e-12);
+        assert!((bounds[3] - 2.5).abs() < 1e-12);
+        assert!((bounds[1] + expected_y).abs() < 1e-12);
+        assert!((bounds[4] - expected_y).abs() < 1e-12);
+        assert_eq!([bounds[2], bounds[5]], [0.0, 0.0]);
+
+        let saved = [
+            -2.5,
+            -(2.5 * (std::f32::consts::PI / 6.0).cos()),
+            0.0,
+            2.5,
+            2.5 * (std::f32::consts::PI / 6.0).cos(),
+            0.0,
+        ];
+        let data = ngon_application(saved, true);
+        let application = chunks(&data).unwrap().remove(0);
+        require_ngon_profile_bounds(&application, &profile, "NGon").unwrap();
+
+        let different = ngon_application([-2.5, -2.5, 0.0, 2.5, 2.5, 0.0], true);
+        let mismatched = chunks(&different)
+            .unwrap()
+            .remove(0);
+        assert!(require_ngon_profile_bounds(&mismatched, &profile, "NGon").is_err());
+        let transformed = ngon_application(saved, false);
+        let untrusted = chunks(&transformed).unwrap().remove(0);
+        assert!(require_ngon_profile_bounds(&untrusted, &profile, "NGon").is_err());
+
+        assert!(profile_for(2.5, 2, [0, 0, 1], 5, 2).is_err());
+        assert!(profile_for(2.5, 101, [0, 0, 1], 5, 2).is_err());
+        assert!(profile_for(0.0, 6, [0, 0, 1], 5, 2).is_err());
+        assert!(profile_for(-2.5, 6, [0, 0, 1], 5, 2).is_err());
+        assert!(profile_for(2.5, 6, [0, 0, 0], 5, 2).is_err());
+        assert!(profile_for(2.5, 6, [1, 0, 1], 5, 2).is_err());
+        assert!(profile_for(2.5, 6, [0, 0.25f32.to_bits(), 1], 5, 2).is_err());
+        assert!(profile_for(2.5, 6, [0, 0, 1], 4, 2).is_err());
+        assert!(profile_for(2.5, 6, [0, 0, 1], 5, 1).is_err());
     }
 
     #[test]

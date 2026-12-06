@@ -46,6 +46,11 @@ with two Bézier knots can still form an area when its two arcs differ.
 Intersecting closed outlines and missing Edit Spline caches produce warnings. Straight spline segments with crossed handles are evaluated as
 straight when their cubic derivative stays nonnegative. Rounded and circular
 outlines are tessellated for preview.
+
+Extrude and Bevel also accept the legacy static, sharp, inscribed NGon
+profile. The modifier must have an identity context and saved planar input
+bounds matching the reconstructed regular polygon. Rounded, circular,
+circumscribed, animated, and unmatched NGon profiles remain unsupported.
 The converter recognizes a move-only Edit Mesh
 record above a single-segment capped Circle Extrude when the entire end
 ring is shifted along the extrusion axis. Other vertex edits and topology

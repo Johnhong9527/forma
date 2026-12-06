@@ -400,6 +400,10 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
     for f in &mesh.faces {
         topo_uv_hash = fnv_mix(topo_uv_hash, f.verts.len() as u64);
         topo_uv_hash = fnv_mix(topo_uv_hash, f.mat_id as u64);
+        topo_uv_hash = fnv_mix(
+            topo_uv_hash,
+            f.smoothing.map_or(u64::MAX, u64::from),
+        );
         for &vi in &f.verts {
             topo_uv_hash = fnv_mix(topo_uv_hash, vi as u64);
         }
@@ -510,7 +514,7 @@ fn solve_trs_between(
     }
     // Verify identical face-vertex topology (guards against any 64-bit hash collision)
     for (fa, fb) in proto.faces.iter().zip(&cand.faces) {
-        if fa.verts != fb.verts || fa.mat_id != fb.mat_id {
+        if fa.verts != fb.verts || fa.mat_id != fb.mat_id || fa.smoothing != fb.smoothing {
             return None;
         }
     }

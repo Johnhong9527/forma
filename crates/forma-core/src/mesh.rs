@@ -84,6 +84,15 @@ pub struct Face {
     pub mat_id: u16,
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+    /// Native 3ds Max smoothing-group bitmask, when the source record stored one.
+    ///
+    /// `None` means the field was absent (for example a primitive mesh or an
+    /// Editable Poly face without the optional smoothing payload). `Some(0)` is
+    /// an explicit hard face; nonzero bits identify smoothing groups. The full
+    /// 32-bit mask is retained so intersecting groups can be resolved at
+    /// shading time instead of being flattened during import.
+    #[serde(default)]
+    pub smoothing: Option<u32>,
 }
 
 impl Face {
@@ -95,6 +104,7 @@ impl Face {
             op_id,
             mat_id: 0,
             uvs: Vec::new(),
+            smoothing: None,
         }
     }
 
@@ -168,7 +178,11 @@ impl PolyMesh {
         }
     }
 
-    /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
+    /// Compute per-face-corner shading normals respecting native smoothing groups,
+    /// `smooth_angle_deg` and `weighted_normals`.
+    /// When a face carries a native smoothing mask, only faces with a directly
+    /// intersecting nonzero mask contribute at a shared vertex (`Some(0)` is hard).
+    /// When no face carries a mask, legacy angle-threshold shading is unchanged.
     /// When `smooth_angle_deg` is `None`, returns flat face normals with guaranteed unit-length
     /// fallback from incident non-degenerate faces on collinear/micro-sliver faces.
     pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
@@ -185,6 +199,22 @@ impl PolyMesh {
         let cos_thresh = self
             .smooth_angle_deg
             .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
+        // Native smoothing groups take precedence over the angle threshold when
+        // the source supplied them. `flat()`/`smooth_angle_deg = None` remains an
+        // explicit override; primitives have no masks and keep legacy behavior.
+        let group_shading = cos_thresh.is_some()
+            && self.faces.iter().any(|face| face.smoothing.is_some());
+        let shares_smoothing = |a: usize, b: usize| -> bool {
+            if a == b {
+                return true;
+            }
+            match (self.faces[a].smoothing, self.faces[b].smoothing) {
+                // A zero mask is an explicit hard face. Only direct intersections
+                // of nonzero masks smooth; overlap is intentionally not transitive.
+                (Some(ga), Some(gb)) => ga != 0 && gb != 0 && (ga & gb) != 0,
+                _ => false,
+            }
+        };
         let face_area: Vec<f64> = if self.weighted_normals || any_degen {
             (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
         } else {
@@ -200,10 +230,34 @@ impl PolyMesh {
             }
         }
 
-        let incident_fallback = |vi: usize| -> Vec3 {
+        // Area times corner opening angle, matching the legacy smooth path.
+        let corner_weight = |nfi: usize, nci: usize| -> f64 {
+            let mut w = if self.weighted_normals {
+                face_area[nfi]
+            } else {
+                1.0
+            };
+            let nf_verts = &self.faces[nfi].verts;
+            let k = nf_verts.len();
+            if k >= 3 {
+                let p = self.verts[nf_verts[nci]];
+                let prev = self.verts[nf_verts[(nci + k - 1) % k]];
+                let next = self.verts[nf_verts[(nci + 1) % k]];
+                let e1 = (prev - p).normalized();
+                let e2 = (next - p).normalized();
+                let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                w *= ang;
+            }
+            w
+        };
+
+        let incident_fallback = |vi: usize, fi: usize| -> Vec3 {
             let mut acc = Vec3::ZERO;
             if vi < v_faces.len() {
                 for &(nfi, _) in &v_faces[vi] {
+                    if group_shading && !shares_smoothing(fi, nfi) {
+                        continue;
+                    }
                     let fn1 = face_n[nfi];
                     if fn1.len_sq() > 1e-18 {
                         acc += fn1 * face_area[nfi];
@@ -220,25 +274,21 @@ impl PolyMesh {
             let mut cn = Vec::with_capacity(f.verts.len());
             for &vi in &f.verts {
                 let mut acc = Vec3::ZERO;
-                if let Some(ct) = cos_thresh {
+                if group_shading {
+                    if fn0_valid && vi < v_faces.len() {
+                        for &(nfi, nci) in &v_faces[vi] {
+                            let fn1 = face_n[nfi];
+                            if fn1.len_sq() > 1e-18 && shares_smoothing(fi, nfi) {
+                                acc += fn1 * corner_weight(nfi, nci);
+                            }
+                        }
+                    }
+                } else if let Some(ct) = cos_thresh {
                     if fn0_valid && vi < v_faces.len() {
                         for &(nfi, nci) in &v_faces[vi] {
                             let fn1 = face_n[nfi];
                             if fn1.len_sq() > 1e-18 && fn0.dot(fn1) >= ct - 1e-6 {
-                                let mut w = if self.weighted_normals { face_area[nfi] } else { 1.0 };
-                                // Multiply by corner opening angle at vertex vi for exact angle+area weighting
-                                let nf_verts = &self.faces[nfi].verts;
-                                let k = nf_verts.len();
-                                if k >= 3 {
-                                    let p = self.verts[nf_verts[nci]];
-                                    let prev = self.verts[nf_verts[(nci + k - 1) % k]];
-                                    let next = self.verts[nf_verts[(nci + 1) % k]];
-                                    let e1 = (prev - p).normalized();
-                                    let e2 = (next - p).normalized();
-                                    let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
-                                    w *= ang;
-                                }
-                                acc += fn1 * w;
+                                acc += fn1 * corner_weight(nfi, nci);
                             }
                         }
                     }
@@ -252,13 +302,13 @@ impl PolyMesh {
                     fn0.normalized()
                 } else {
                     // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
-                    let fb = incident_fallback(vi);
+                    let fb = incident_fallback(vi, fi);
                     if fb.len_sq() > 1e-18 {
                         fb.normalized()
                     } else {
                         let mut face_fb = Vec3::ZERO;
                         for &ovi in &f.verts {
-                            face_fb += incident_fallback(ovi);
+                            face_fb += incident_fallback(ovi, fi);
                         }
                         if face_fb.len_sq() > 1e-18 {
                             face_fb.normalized()
@@ -562,6 +612,7 @@ impl PolyMesh {
                     let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
+                    nf.smoothing = f.smoothing;
                     nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
                     out.faces.push(nf);
                 }
@@ -570,6 +621,7 @@ impl PolyMesh {
                     let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
+                    nf.smoothing = f.smoothing;
                     out.faces.push(nf);
                 }
             }

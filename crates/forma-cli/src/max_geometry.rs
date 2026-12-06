@@ -1564,6 +1564,100 @@ fn apply_bend(
     Ok(())
 }
 
+// Preview evaluator for the observed linear, zero-curve native Taper model.
+// The exact 3ds Max curve, limit and single-effect-axis behavior has not been
+// independently verified, so those cases remain explicit errors.
+fn apply_taper(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+) -> Result<(), String> {
+    let refs = references(&fields(modifier)?)?;
+    let [gizmo, center, params] = refs.as_slice() else {
+        return Err("Missing MAX Taper references".into());
+    };
+    let params = scene.get(*params)?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported MAX Taper parameter block".into());
+    }
+    let slots = inline_parameters::<8>(params)?;
+    let number = |slot: usize, name: &str| {
+        slots[slot]
+            .map(f32::from_bits)
+            .filter(|value| value.is_finite())
+            .map(f64::from)
+            .ok_or_else(|| format!("Missing or animated MAX Taper {name}"))
+    };
+    let amount = number(0, "amount")?;
+    if number(1, "curve")? != 0.0 {
+        return Err("MAX Taper curves are not supported".into());
+    }
+    if amount.abs() < 1e-6 {
+        return Ok(());
+    }
+    if slots[2] != Some(2) {
+        return Err("Unsupported MAX Taper primary axis".into());
+    }
+    if slots[3] != Some(2) {
+        return Err("Unsupported MAX Taper effect axis".into());
+    }
+    if slots[4] != Some(0) {
+        return Err("MAX Taper symmetry is not supported".into());
+    }
+    if slots[5] != Some(0) {
+        return Err("MAX Taper limits are not supported".into());
+    }
+
+    // User-transformed Taper gizmos need a separately validated SimpleMod
+    // composition. Require the saved default gizmo and center, as for Bend.
+    let placement = prs_transform(scene, *gizmo)?;
+    let center = point(&control_values(
+        scene,
+        *center,
+        &[0x2008, 0x442312],
+        &[0x2503],
+    )?)?;
+    if placement.linear != Transform::IDENTITY.linear
+        || placement.translation != Vec3::ZERO
+        || center != Vec3::ZERO
+    {
+        return Err("Unsupported non-default MAX Taper gizmo or center".into());
+    }
+    let app = fields(application)?;
+    if value(&app, 0x2512).is_some() {
+        return Err("Unsupported MAX Taper modifier-local data".into());
+    }
+    let context = modifier_context(value(&app, 0x2510).ok_or("Missing MAX Taper context")?)?;
+    let bounds = floats(value(&app, 0x2511).ok_or("Missing MAX Taper bounds")?)?;
+    let [_, _, z0, _, _, z1] = bounds.as_slice() else {
+        return Err("Invalid MAX Taper bounds".into());
+    };
+    let height = z1 - z0;
+    if height <= 1e-9 {
+        return Err("Empty MAX Taper bounds".into());
+    }
+    let to_object = context.inverse()?;
+    for vertex in &mut mesh.verts {
+        let p = context.apply(*vertex);
+        // Primary Z keeps its longitudinal coordinate. The combined lateral
+        // effect axis scales both X and Y by the same linear factor.
+        let scale = 1.0 + amount * p.z / height;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("MAX Taper produced a nonpositive scale".into());
+        }
+        let position = to_object.apply(Vec3::new(p.x * scale, p.y * scale, p.z));
+        if ![position.x, position.y, position.z]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err("MAX Taper produced a non-finite point".into());
+        }
+        *vertex = position;
+    }
+    Ok(())
+}
+
 const FFD_2X2X2: u64 = 0x2cd10bd021325596;
 const FFD_3X3X3: u64 = 0x2cd10bd921325596;
 const FFD_4X4X4: u64 = 0x2cd10bd821325596;
@@ -1997,7 +2091,6 @@ fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     let mut mesh = PolyMesh::new();
     mesh.verts = points;
     let mut skipped = 0;
-    let mut smooth = false;
     for (index, row) in faces.chunks_exact(20).enumerate() {
         let [a, b, c] = mesh_indices(row);
         if a >= vertex_count || b >= vertex_count || c >= vertex_count || a == b || b == c || c == a
@@ -2006,7 +2099,8 @@ fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
             continue;
         }
         let face = mesh.add_face(vec![a, b, c], 0, None);
-        smooth |= row[12..16] != [0; 4];
+        mesh.faces[face].smoothing =
+            Some(u32::from_le_bytes(row[12..16].try_into().unwrap()));
         if let Some((vertices, indices)) = &uv {
             mesh.faces[face].uvs = indices[index]
                 .map(|i| {
@@ -2021,9 +2115,6 @@ fn decode_editable_mesh(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     }
     if skipped != 0 {
         eprintln!("WARNING: {name}: skipped {skipped} invalid Editable Mesh triangles");
-    }
-    if smooth {
-        eprintln!("WARNING: {name}: Editable Mesh smoothing groups are not restored");
     }
     Ok(mesh)
 }
@@ -2108,17 +2199,16 @@ fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
     }
     let mut kept = Vec::new();
     let mut degrees = Vec::new();
-    let mut smoothing = false;
-    let mut add_face = |indices: Vec<usize>, smooth: bool| {
+    let mut add_face = |indices: Vec<usize>, smoothing: Option<u32>| {
         let degree = indices.len();
         if indices.iter().all(|&index| index < mesh.verts.len()) {
             let mut unique = indices.clone();
             unique.sort_unstable();
             unique.dedup();
             if unique.len() == indices.len() {
-                smoothing |= smooth;
                 kept.push(degrees.len());
-                mesh.add_face(indices, 0, None);
+                let face = mesh.add_face(indices, 0, None);
+                mesh.faces[face].smoothing = smoothing;
             }
         }
         degrees.push(degree);
@@ -2141,11 +2231,17 @@ fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
             if flags & 8 != 0 {
                 take_poly_data(&mut records, 2)?;
             }
-            let smooth = flags & 16 != 0 && word(take_poly_data(&mut records, 4)?) != Some(0);
+            // The optional 32-bit payload is the complete smoothing mask. A
+            // missing field stays `None`; an explicit zero stays `Some(0)`.
+            let smoothing = if flags & 16 != 0 {
+                Some(word(take_poly_data(&mut records, 4)?).ok_or("Missing Editable Poly smoothing mask")?)
+            } else {
+                None
+            };
             if flags & 32 != 0 {
                 take_poly_data(&mut records, (indices.len() - 3) * 8)?;
             }
-            add_face(indices, smooth);
+            add_face(indices, smoothing);
         }
         if !records.is_empty() {
             return Err("Editable Poly face count does not match its payload".into());
@@ -2162,7 +2258,8 @@ fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
             if !indices.is_empty() {
                 return Err("Unexpected data after Editable Poly face indices".into());
             }
-            add_face(face, false);
+            // Sparse face chunks do not carry the optional smoothing payload.
+            add_face(face, None);
         }
     }
     if mesh.faces.is_empty() {
@@ -2180,9 +2277,6 @@ fn decode_editable_poly(parts: &[Chunk<'_>], name: &str) -> Result<PolyMesh, Str
             "WARNING: {name}: skipped {} invalid Editable Poly faces",
             degrees.len() - kept.len()
         );
-    }
-    if smoothing {
-        eprintln!("WARNING: {name}: Editable Poly smoothing groups are not restored");
     }
     Ok(mesh)
 }
@@ -3979,6 +4073,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     let mut edited_material = false;
     let mut used_symmetry = false;
     for entry in upper.iter().rev() {
+        let smoothing_before = mesh.faces.iter().any(|face| face.smoothing.is_some());
         let modifier = scene.get(entry.reference)?;
         match scene.guid(modifier) {
             Some(0x10) => {
@@ -3987,6 +4082,13 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     .as_ref()
                     .ok_or("Missing MAX Bend modifier context")?;
                 apply_bend(scene, modifier, application, &mut mesh)?;
+            }
+            Some(0x20) => {
+                let application = entry
+                    .application
+                    .as_ref()
+                    .ok_or("Missing MAX Taper modifier context")?;
+                apply_taper(scene, modifier, application, &mut mesh)?;
             }
             Some(guid @ (FFD_2X2X2 | FFD_3X3X3 | FFD_4X4X4)) => {
                 let application = entry
@@ -4056,6 +4158,12 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     scene.class_name(modifier)
                 ));
             }
+        }
+        if smoothing_before && !mesh.faces.iter().any(|face| face.smoothing.is_some()) {
+            eprintln!(
+                "WARNING: {name}: {} changed topology without preserving MAX smoothing groups",
+                scene.class_name(modifier)
+            );
         }
     }
     apply_mesh_placement(&mut mesh, placement)?;
@@ -4423,6 +4531,150 @@ mod tests {
     }
 
     #[test]
+    fn taper_linear_primary_z_scales_both_laterals_and_rejects_unsupported_modes() {
+        fn chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+            let mut out = id.to_le_bytes().to_vec();
+            let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+            out.extend(size.to_le_bytes());
+            out.extend(data);
+            out
+        }
+        fn pack_words(values: &[u32]) -> Vec<u8> {
+            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        }
+        fn pack_floats(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        }
+        fn parameters(values: [u32; 8]) -> Vec<u8> {
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(slot, value)| {
+                    let parts = [
+                        chunk(3, &(slot as u32).to_le_bytes(), false),
+                        chunk(0x0100, &value.to_le_bytes(), false),
+                    ]
+                    .concat();
+                    chunk(2, &parts, true)
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        }
+        let evaluate = |values: [u32; 8], bounds: [f32; 6]| -> Result<PolyMesh, String> {
+            let payloads = vec![
+                chunk(0x2034, &pack_words(&[1, 2, 3]), false),
+                chunk(0x2034, &pack_words(&[4, 5, 6]), false),
+                chunk(0x2503, &pack_floats(&[0.0, 0.0, 0.0]), false),
+                parameters(values),
+                chunk(0x2503, &pack_floats(&[0.0, 0.0, 0.0]), false),
+                chunk(0x2504, &pack_floats(&[0.0, 0.0, 0.0, 1.0]), false),
+                chunk(0x2505, &pack_floats(&[1.0, 1.0, 1.0]), false),
+                [
+                    chunk(
+                        0x2510,
+                        &pack_floats(&[
+                            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        ]),
+                        false,
+                    ),
+                    chunk(0x2511, &pack_floats(&bounds), false),
+                ]
+                .concat(),
+            ];
+            let classes: Vec<Class> = [
+                Some(0x20),
+                Some(0x2005),
+                Some(0x2008),
+                Some(8),
+                Some(0x2008),
+                Some(0x442313),
+                Some(0x2010),
+                Some(0x2500),
+            ]
+            .into_iter()
+            .map(|guid| Class {
+                name: String::new(),
+                guid,
+                super_id: None,
+            })
+            .collect();
+            let records: Vec<Chunk<'_>> = payloads
+                .iter()
+                .enumerate()
+                .map(|(id, payload)| Chunk {
+                    id: id as u16,
+                    payload,
+                    is_container: true,
+                })
+                .collect();
+            let scene = Scene {
+                records,
+                classes: &classes,
+            };
+            let mut mesh = PolyMesh::new();
+            for z in [-5.0, 0.0, 5.0] {
+                mesh.add_vert(Vec3::new(2.0, 3.0, z));
+            }
+            let face = mesh.add_face(vec![0, 1, 2], 0, None);
+            mesh.faces[face].mat_id = 7;
+            mesh.faces[face].uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+            apply_taper(&scene, &scene.records[0], &scene.records[7], &mut mesh)?;
+            Ok(mesh)
+        };
+
+        let amount = 0.4_f32;
+        let slots = [
+            amount.to_bits(),
+            0,
+            2,
+            2,
+            0,
+            0,
+            5.0_f32.to_bits(),
+            (-5.0_f32).to_bits(),
+        ];
+        let bounds = [-1.0, -1.0, -5.0, 1.0, 1.0, 5.0];
+        let tapered = evaluate(slots, bounds).unwrap();
+        let amount = f64::from(amount);
+        for (vertex, z) in tapered.verts.iter().zip([-5.0, 0.0, 5.0]) {
+            let scale = 1.0 + amount * z / 10.0;
+            assert!((vertex.x - 2.0 * scale).abs() < 1e-9);
+            assert!((vertex.y - 3.0 * scale).abs() < 1e-9);
+            assert!((vertex.z - z).abs() < 1e-9);
+        }
+        assert_eq!(tapered.faces.len(), 1);
+        assert_eq!(tapered.faces[0].verts.as_slice(), &[0, 1, 2]);
+        assert_eq!(tapered.faces[0].mat_id, 7);
+        assert_eq!(
+            tapered.faces[0].uvs,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+        );
+
+        let mut curved = slots;
+        curved[1] = 0.25_f32.to_bits();
+        assert!(evaluate(curved, bounds).is_err());
+        let mut zero_amount_curve = slots;
+        zero_amount_curve[0] = 0;
+        zero_amount_curve[1] = 0.25_f32.to_bits();
+        assert!(evaluate(zero_amount_curve, bounds).is_err());
+        let mut wrong_axis = slots;
+        wrong_axis[2] = 1;
+        assert!(evaluate(wrong_axis, bounds).is_err());
+        let mut single_effect = slots;
+        single_effect[3] = 0;
+        assert!(evaluate(single_effect, bounds).is_err());
+        let mut symmetric = slots;
+        symmetric[4] = 1;
+        assert!(evaluate(symmetric, bounds).is_err());
+        let mut limited = slots;
+        limited[5] = 1;
+        assert!(evaluate(limited, bounds).is_err());
+        let mut reflected = slots;
+        reflected[0] = (-5.0_f32).to_bits();
+        assert!(evaluate(reflected, bounds).is_err());
+    }
+
+    #[test]
     fn spline_sampling_keeps_true_backtracking_but_skips_straight_crossed_handles() {
         let point = |x| Vec3::new(x, 0.0, 0.0);
         assert!(monotone_collinear_segment(
@@ -4778,6 +5030,93 @@ mod tests {
         let mut truncated = chunks;
         truncated[1].payload = &faces[..faces.len() - 1];
         assert!(decode_editable_poly(&truncated, "fixture").is_err());
+    }
+
+    #[test]
+    fn editable_mesh_retains_full_smoothing_masks_including_zero() {
+        let mut vertices = 6u32.to_le_bytes().to_vec();
+        for (x, y, z) in [
+            (0.0f32, 0.0f32, 0.0f32),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (-1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+        ] {
+            vertices.extend([x, y, z].into_iter().flat_map(f32::to_le_bytes));
+        }
+        let mut faces = 4u32.to_le_bytes().to_vec();
+        for (indices, mask) in [
+            ([0u32, 1, 2], 1u32),
+            ([0, 2, 3], 3),
+            ([0, 3, 4], 2),
+            ([0, 1, 5], 0),
+        ] {
+            for index in indices {
+                faces.extend(index.to_le_bytes());
+            }
+            faces.extend(mask.to_le_bytes());
+            faces.extend(0u32.to_le_bytes());
+        }
+        let parts = [
+            (0x0914, vertices.as_slice()),
+            (0x0912, faces.as_slice()),
+        ]
+        .map(|(id, payload)| Chunk {
+            id,
+            payload,
+            is_container: false,
+        });
+        let mesh = decode_editable_mesh(&parts, "fixture").unwrap();
+        assert_eq!(
+            mesh.faces.iter().map(|face| face.smoothing).collect::<Vec<_>>(),
+            [Some(1), Some(3), Some(2), Some(0)]
+        );
+    }
+
+    #[test]
+    fn editable_poly_retains_optional_smoothing_masks_and_distinguishes_missing() {
+        let mut vertices = 5u32.to_le_bytes().to_vec();
+        for (x, y, z) in [
+            (0.0f32, 0.0f32, 0.0f32),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (-1.0, 0.0, 0.0),
+        ] {
+            vertices.extend(0u32.to_le_bytes());
+            vertices.extend([x, y, z].into_iter().flat_map(f32::to_le_bytes));
+        }
+        let mut records = 4u32.to_le_bytes().to_vec();
+        for (indices, mask) in [
+            ([0u32, 1, 2], Some(1u32)),
+            ([0, 2, 3], Some(3)),
+            ([0, 3, 4], Some(2)),
+            ([0, 1, 4], None),
+        ] {
+            records.extend((indices.len() as u32).to_le_bytes());
+            for index in indices {
+                records.extend(index.to_le_bytes());
+            }
+            records.extend((if mask.is_some() { 16u16 } else { 0 }).to_le_bytes());
+            if let Some(mask) = mask {
+                records.extend(mask.to_le_bytes());
+            }
+        }
+        let parts = [
+            (0x0100, vertices.as_slice()),
+            (0x011a, records.as_slice()),
+        ]
+        .map(|(id, payload)| Chunk {
+            id,
+            payload,
+            is_container: false,
+        });
+        let mesh = decode_editable_poly(&parts, "fixture").unwrap();
+        assert_eq!(
+            mesh.faces.iter().map(|face| face.smoothing).collect::<Vec<_>>(),
+            [Some(1), Some(3), Some(2), None]
+        );
     }
 
     #[test]

@@ -95,6 +95,16 @@ gizmos and region-limited deformation are unsupported. See the
 [Autodesk Bend modifier reference](https://help.autodesk.com/cloudhelp/2019/ENU/3DSMax-MAXScript/files/GUID-8368DDA3-2234-4355-9162-9FBB6A51E07E.htm)
 for the modifier axes.
 
+Taper previews support the observed static ParamBlock layout with the same
+saved modifier context and bounding box, default gizmo and center as Bend.
+The current linear evaluator requires zero curve, no limits, no symmetry,
+primary Z and the combined lateral effect axis. It scales both lateral axes
+by `1 + amount * z / height` using the gizmo-local longitudinal coordinate
+and saved height, and leaves that coordinate unchanged. Nonzero curve,
+limits, symmetry, single effect axes, custom gizmos or centers, nonpositive
+scale factors and animated parameters are rejected. The native 3ds Max Taper
+math has not been independently verified for this preview.
+
 The static FFD 2x2x2, 3x3x3 and 4x4x4 modifiers use their saved context,
 source bounds and control points in stack order. The preview evaluator
 uses a tensor-product Bernstein lattice and honors Only In Volume and
@@ -152,7 +162,11 @@ transforms are baked into named meshes. Choose the source unit explicitly.
 
 Unsupported objects and modifiers produce warnings. The converter can
 return a partial preview and reports how many mesh nodes were exported.
-Stored smoothing groups are reported and currently use flat shading.
+Stored Editable Mesh and Editable Poly smoothing-group bitmasks are preserved,
+including explicit zero masks, and drive GLB corner normals. If a later
+topology-changing modifier rebuilds faces without smoothing data, the converter
+reports that loss rather than silently flat-shading. Native per-face material IDs
+and source materials/textures are not part of the GLB preview yet.
 Legacy planar, box and cylindrical UVW Maps can override the generated
 texture coordinates on map channel 1. Cylindrical projection handles the
 repeat seam and supports optional planar caps. The converter uses the saved modifier

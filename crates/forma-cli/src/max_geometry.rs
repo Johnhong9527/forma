@@ -5031,6 +5031,262 @@ fn radial_line_stack(scene: &Scene<'_>, stack: &[StackModifier<'_>]) -> bool {
                 .is_ok_and(|modifier| scene.guid(modifier) == Some(UVW_MAP)))
 }
 
+const CHAMFER_BOX: u64 = 0x48ea0f971ad73f40;
+const CHAMFER_BOX_UVW_SCOPE: u32 = 0x1000_0100;
+
+struct ChamferBox {
+    width: f64,
+    length: f64,
+    height: f64,
+    fillet: f64,
+}
+
+/// Reads the observed static class-8 ChamferBox ParamBlock. Only one segment
+/// per axis, generated texture coordinates and flat shading are accepted.
+fn chamfer_box_parameters(params: &Chunk<'_>) -> Result<ChamferBox, String> {
+    let parameters = fields(params)?;
+    let [count, version, slots @ ..] = parameters.as_slice() else {
+        return Err("Incomplete MAX ChamferBox parameter block".into());
+    };
+    if count.id != 0x0001
+        || count.is_container
+        || count.payload != 10u32.to_le_bytes()
+        || version.id != 0x0005
+        || version.is_container
+        || version.payload != 1u16.to_le_bytes()
+        || slots.len() != 10
+    {
+        return Err("Unsupported MAX ChamferBox parameter block layout".into());
+    }
+    let mut values = [0_u32; 10];
+    for (index, (slot, output)) in slots.iter().zip(&mut values).enumerate() {
+        if slot.id != 0x0002 || !slot.is_container {
+            return Err("Unsupported MAX ChamferBox parameter record".into());
+        }
+        let parts = fields(slot)?;
+        let (key, scalar) = if index < 8 {
+            let [key, marker, scalar] = parts.as_slice() else {
+                return Err("Unsupported or animated MAX ChamferBox parameter slot".into());
+            };
+            if marker.id != 0x0004 || marker.is_container || !marker.payload.is_empty() {
+                return Err("Unsupported or animated MAX ChamferBox parameter slot".into());
+            }
+            (key, scalar)
+        } else {
+            let [key, scalar] = parts.as_slice() else {
+                return Err("Unsupported or animated MAX ChamferBox parameter slot".into());
+            };
+            (key, scalar)
+        };
+        let scalar_id = if index < 4 { 0x0100 } else { 0x0101 };
+        if key.id != 0x0003
+            || key.is_container
+            || key.payload != (index as u32).to_le_bytes()
+            || scalar.id != scalar_id
+            || scalar.is_container
+            || scalar.payload.len() != 4
+        {
+            return Err("Unsupported MAX ChamferBox parameter layout".into());
+        }
+        *output = word(scalar.payload).ok_or("Incomplete MAX ChamferBox parameter value")?;
+    }
+    let dimension = |slot: usize| {
+        let value = f64::from(f32::from_bits(values[slot]));
+        (value.is_finite() && value > 0.0)
+            .then_some(value)
+            .ok_or("Unsupported MAX ChamferBox dimension")
+    };
+    let length = dimension(0)?;
+    let width = dimension(1)?;
+    let height = dimension(2)?;
+    let fillet = dimension(3)?;
+    if values[4..=7].iter().any(|&value| value != 1) || values[8] != 1 || values[9] != 0 {
+        return Err("Unsupported MAX ChamferBox segments, mapping or smoothing".into());
+    }
+    if fillet >= width.min(length).min(height) * 0.5 {
+        return Err("MAX ChamferBox fillet is too large".into());
+    }
+    Ok(ChamferBox {
+        width,
+        length,
+        height,
+        fillet,
+    })
+}
+
+/// The observed ChamferBox UVW Map application stores only an identity context,
+/// input bounds and the 0x10000100 whole-object scope flag. No local data chunk
+/// is accepted, because its UVs are applied exactly once by this preview.
+fn require_chamfer_box_uvw_application(application: &Chunk<'_>) -> Result<[f64; 6], String> {
+    let app = fields(application)?;
+    let [context, bounds, scope] = app.as_slice() else {
+        return Err("Unsupported MAX ChamferBox UVW Map application".into());
+    };
+    if context.id != UVW_MAP_CONTEXT
+        || context.is_container
+        || context.payload.len() != UVW_MAP_CONTEXT_BYTES
+        || bounds.id != UVW_MAP_BOUNDS
+        || bounds.is_container
+        || bounds.payload.len() != UVW_MAP_BOUNDS_BYTES
+        || scope.id != UVW_MAP_WHOLE_OBJECT
+        || scope.is_container
+        || scope.payload != CHAMFER_BOX_UVW_SCOPE.to_le_bytes().as_slice()
+    {
+        return Err("Unsupported MAX ChamferBox UVW Map application".into());
+    }
+    require_identity_application(application, "ChamferBox UVW Map")?;
+    application_bbox(application, "ChamferBox UVW Map")
+}
+
+fn chamfer_box_bbox_close(actual: [f64; 6], saved: [f64; 6]) -> bool {
+    let span = (saved[3] - saved[0])
+        .abs()
+        .max((saved[4] - saved[1]).abs())
+        .max((saved[5] - saved[2]).abs())
+        .max(1.0);
+    let tolerance = 1e-5 * span;
+    actual
+        .iter()
+        .zip(saved)
+        .all(|(&actual, saved)| (actual - saved).abs() <= tolerance)
+}
+
+fn chamfer_box_face(mesh: &mut PolyMesh, verts: &[usize], interior: Vec3) {
+    let face = mesh.add_face(verts.to_vec(), 0, None);
+    if mesh.face_normal(face).dot(mesh.face_centroid(face) - interior) < 0.0 {
+        mesh.faces[face].verts.reverse();
+    }
+    let corners = mesh.faces[face].verts.len();
+    mesh.faces[face].uvs = (0..corners)
+        .map(|corner| {
+            [
+                if corner == 0 || corner == 3 { 0.0 } else { 1.0 },
+                if corner < 2 { 0.0 } else { 1.0 },
+            ]
+        })
+        .collect();
+}
+
+/// Rebuilds the one-segment ChamferBox preview as 24 corner points, six
+/// principal quads, twelve edge quads and eight corner triangles. The generated
+/// UVs are preview-only and are replaced by the following UVW Map.
+fn chamfer_box_geometry(settings: &ChamferBox) -> PolyMesh {
+    let half_width = settings.width * 0.5;
+    let half_length = settings.length * 0.5;
+    let height = settings.height;
+    let fillet = settings.fillet;
+    let inset_width = half_width - fillet;
+    let inset_length = half_length - fillet;
+    let mut mesh = PolyMesh::new();
+    for corner in 0..8usize {
+        let sx = if corner & 4 != 0 { 1.0 } else { -1.0 };
+        let sy = if corner & 2 != 0 { 1.0 } else { -1.0 };
+        let sz = if corner & 1 != 0 { 1.0 } else { -1.0 };
+        let (z, inset_z) = if sz > 0.0 {
+            (height, height - fillet)
+        } else {
+            (0.0, fillet)
+        };
+        mesh.add_vert(Vec3::new(sx * half_width, sy * inset_length, inset_z));
+        mesh.add_vert(Vec3::new(sx * inset_width, sy * half_length, inset_z));
+        mesh.add_vert(Vec3::new(sx * inset_width, sy * inset_length, z));
+    }
+    let interior = Vec3::new(0.0, 0.0, height * 0.5);
+    for (corners, point) in [
+        ([4usize, 6, 7, 5], 0usize),
+        ([0, 1, 3, 2], 0),
+        ([3, 7, 6, 2], 1),
+        ([0, 4, 5, 1], 1),
+        ([1, 5, 7, 3], 2),
+        ([0, 2, 6, 4], 2),
+    ] {
+        let verts: [usize; 4] = corners.map(|corner| 3 * corner + point);
+        chamfer_box_face(&mut mesh, &verts, interior);
+    }
+    for ix in 0..2usize {
+        for iy in 0..2usize {
+            let corner = ix * 4 + iy * 2;
+            let next = corner + 1;
+            let verts = [3 * corner, 3 * corner + 1, 3 * next + 1, 3 * next];
+            chamfer_box_face(&mut mesh, &verts, interior);
+        }
+    }
+    for ix in 0..2usize {
+        for iz in 0..2usize {
+            let corner = ix * 4 + iz;
+            let next = corner + 2;
+            let verts = [3 * corner, 3 * corner + 2, 3 * next + 2, 3 * next];
+            chamfer_box_face(&mut mesh, &verts, interior);
+        }
+    }
+    for iy in 0..2usize {
+        for iz in 0..2usize {
+            let corner = iy * 2 + iz;
+            let next = corner + 4;
+            let verts = [
+                3 * corner + 1,
+                3 * corner + 2,
+                3 * next + 2,
+                3 * next + 1,
+            ];
+            chamfer_box_face(&mut mesh, &verts, interior);
+        }
+    }
+    for corner in 0..8usize {
+        let verts = [3 * corner, 3 * corner + 1, 3 * corner + 2];
+        chamfer_box_face(&mut mesh, &verts, interior);
+    }
+    mesh
+}
+
+/// Preview of the legacy ChamferBox primitive. Only the exact observed stack of
+/// one channel-1 UVW Map is accepted; the primitive is rebuilt from its known
+/// parameters and the sole map is applied here so it is not applied twice.
+/// Native triangle order and smoothing groups are not promised.
+fn chamfer_box_preview(
+    scene: &Scene<'_>,
+    base: &Chunk<'_>,
+    stack: &[StackModifier<'_>],
+) -> Result<PolyMesh, String> {
+    let [entry] = stack else {
+        return Err("ChamferBox preview requires exactly one UVW Map".into());
+    };
+    let modifier = scene.get(entry.reference)?;
+    if scene.guid(modifier) != Some(UVW_MAP) {
+        return Err("ChamferBox preview requires exactly one UVW Map".into());
+    }
+    let application = entry
+        .application
+        .as_ref()
+        .ok_or("Missing ChamferBox UVW Map application")?;
+    let saved = require_chamfer_box_uvw_application(application)?;
+    let params = scene.get(
+        node_reference(&fields(base)?, 0)?.ok_or("Missing MAX ChamferBox parameters")?,
+    )?;
+    if scene.guid(params) != Some(8) {
+        return Err("Unsupported MAX ChamferBox parameter block".into());
+    }
+    let settings = chamfer_box_parameters(params)?;
+    let expected = [
+        -settings.width * 0.5,
+        -settings.length * 0.5,
+        0.0,
+        settings.width * 0.5,
+        settings.length * 0.5,
+        settings.height,
+    ];
+    if !chamfer_box_bbox_close(expected, saved) {
+        return Err("MAX ChamferBox bounds do not match its parameters".into());
+    }
+    let mut mesh = chamfer_box_geometry(&settings);
+    let actual = point_bbox(&mesh.verts).ok_or("ChamferBox has no vertices")?;
+    if !chamfer_box_bbox_close(actual, saved) {
+        return Err("MAX ChamferBox geometry does not match the saved bounds".into());
+    }
+    UvwMap::read(scene, modifier, application)?.apply(&mut mesh)?;
+    Ok(mesh)
+}
+
 fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Result<Part, String> {
     let name = utf16(value(node, 0x0962).ok_or("MAX mesh node has no name")?)?;
     let chain = parent_chain(scene, node)?;
@@ -5062,6 +5318,11 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
             eprintln!("WARNING: {name}: {warning}");
         }
         (mesh, stack)
+    } else if scene.guid(base) == Some(CHAMFER_BOX) {
+        // The sole UVW Map is consumed by the preview so the normal upper-stack
+        // pass cannot project the primitive a second time.
+        let mesh = chamfer_box_preview(scene, base, stack)?;
+        (mesh, &[] as &[StackModifier<'_>])
     } else if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
     } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
@@ -8269,5 +8530,136 @@ mod tests {
         )
         .is_err());
         assert_eq!(mesh.faces[0].uvs, stale);
+    }
+
+    #[test]
+    fn chamfer_box_preview_builds_a_watertight_chamfered_box() {
+        fn parameter_chunk(index: usize, value: u32) -> Vec<u8> {
+            let scalar_id = if index < 4 { 0x0100 } else { 0x0101 };
+            let mut parts = vec![max_chunk(3, &(index as u32).to_le_bytes(), false)];
+            if index < 8 {
+                parts.push(max_chunk(4, &[], false));
+            }
+            parts.push(max_chunk(scalar_id, &value.to_le_bytes(), false));
+            max_chunk(2, &parts.concat(), true)
+        }
+        fn parameter_bytes(values: [u32; 10]) -> Vec<u8> {
+            let mut bytes = [
+                max_chunk(1, &10u32.to_le_bytes(), false),
+                max_chunk(5, &1u16.to_le_bytes(), false),
+            ]
+            .concat();
+            for (index, value) in values.into_iter().enumerate() {
+                bytes.extend(parameter_chunk(index, value));
+            }
+            bytes
+        }
+        let values = [
+            2.0f32.to_bits(),
+            4.0f32.to_bits(),
+            3.0f32.to_bits(),
+            0.25f32.to_bits(),
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+        ];
+        let parameters = parameter_bytes(values);
+        let record = Chunk {
+            id: 0,
+            payload: &parameters,
+            is_container: true,
+        };
+        let settings = chamfer_box_parameters(&record).unwrap();
+        assert_eq!(
+            (
+                settings.width,
+                settings.length,
+                settings.height,
+                settings.fillet
+            ),
+            (4.0, 2.0, 3.0, 0.25)
+        );
+
+        let mesh = chamfer_box_geometry(&settings);
+        assert_eq!(mesh.verts.len(), 24);
+        assert_eq!(mesh.faces.len(), 26);
+        assert_eq!(
+            mesh.faces
+                .iter()
+                .map(|face| face.verts.len() - 2)
+                .sum::<usize>(),
+            44
+        );
+        let mut edges = std::collections::HashMap::new();
+        for face in &mesh.faces {
+            assert_eq!(face.uvs.len(), face.verts.len());
+            for (index, &a) in face.verts.iter().enumerate() {
+                let b = face.verts[(index + 1) % face.verts.len()];
+                *edges.entry((a.min(b), a.max(b))).or_insert(0usize) += 1;
+            }
+        }
+        assert_eq!(edges.len(), 48);
+        assert!(edges.values().all(|&uses| uses == 2));
+        let interior = Vec3::new(0.0, 0.0, 1.5);
+        for face in 0..mesh.faces.len() {
+            assert!(mesh.face_normal(face).dot(mesh.face_centroid(face) - interior) > 0.0);
+        }
+        let bbox = point_bbox(&mesh.verts).unwrap();
+        assert!(chamfer_box_bbox_close(bbox, [-2.0, -1.0, 0.0, 2.0, 1.0, 3.0]));
+
+        let mut bad_segments = values;
+        bad_segments[5] = 2;
+        let bytes = parameter_bytes(bad_segments);
+        assert!(
+            chamfer_box_parameters(&Chunk {
+                id: 0,
+                payload: &bytes,
+                is_container: true,
+            })
+            .is_err()
+        );
+        let mut bad_fillet = values;
+        bad_fillet[3] = 2.0f32.to_bits();
+        let bytes = parameter_bytes(bad_fillet);
+        assert!(
+            chamfer_box_parameters(&Chunk {
+                id: 0,
+                payload: &bytes,
+                is_container: true,
+            })
+            .is_err()
+        );
+
+        let context = max_chunk(
+            0x2510,
+            &pack_f32(&[
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+            ]),
+            false,
+        );
+        let bounds = max_chunk(0x2511, &pack_f32(&[-2.0, -1.0, 0.0, 2.0, 1.0, 3.0]), false);
+        let scope = max_chunk(0x2513, &0x1000_0100u32.to_le_bytes(), false);
+        let application_bytes = max_chunk(0x2500, &[context.clone(), bounds, scope].concat(), true);
+        let application = chunks(&application_bytes).unwrap().remove(0);
+        assert_eq!(
+            require_chamfer_box_uvw_application(&application).unwrap(),
+            [-2.0, -1.0, 0.0, 2.0, 1.0, 3.0]
+        );
+        let application_bytes = max_chunk(
+            0x2500,
+            &[
+                context,
+                max_chunk(0x2512, &[], false),
+                max_chunk(0x2511, &pack_f32(&[-2.0, -1.0, 0.0, 2.0, 1.0, 3.0]), false),
+                max_chunk(0x2513, &0x1000_0100u32.to_le_bytes(), false),
+            ]
+            .concat(),
+            true,
+        );
+        let application = chunks(&application_bytes).unwrap().remove(0);
+        assert!(require_chamfer_box_uvw_application(&application).is_err());
     }
 }

@@ -231,6 +231,11 @@ no `0x2512` or unknown chunks. Its read and apply must both succeed; otherwise
 the object is rejected instead of keeping stale or Unwrap-derived UVs.
 Intermediate UVW Maps and all other stacks retain the warning behavior.
 
+The legacy flat-shaded, single-segment ChamferBox is supported when a sole
+channel-1 UVW Map supplies matching input bounds. The preview rebuilds the
+chamfer geometry and applies the saved projection. Other ChamferBox stacks
+and native face ordering remain outside the preview scope.
+
 ## Verify an existing GLB
 
 ```sh

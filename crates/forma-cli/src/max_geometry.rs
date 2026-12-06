@@ -4498,18 +4498,19 @@ fn apply_symmetry(
         }
     }
     // Current-format planar single-axis X modifiers in the sample set.
-    // Require the observed legacy and axis flags to agree.
+    // Require the observed legacy and axis flags to agree. Slot 9 is the
+    // observed planar X direction override; see `symmetry_keep_positive`.
     let [
         Some(0),
         Some(1),
         Some(weld @ 0..=1),
         Some(threshold),
-        Some(flip @ 0..=1),
+        Some(flip),
         Some(0),
         Some(1),
         Some(0),
         Some(0),
-        Some(0),
+        Some(direction),
         Some(0),
         Some(0),
         Some(2),
@@ -4518,17 +4519,38 @@ fn apply_symmetry(
         Some(0),
         None,
         Some(0),
-        Some(_),
+        Some(slice_threshold),
     ] = settings
     else {
         return Err("Unsupported MAX Symmetry axis or mode".into());
     };
+    if direction == 1 && slice_threshold != threshold {
+        return Err("Unsupported MAX Symmetry separate slice and weld thresholds".into());
+    }
     let threshold = f32::from_bits(threshold) as f64;
+    let keep_positive = symmetry_keep_positive(flip, direction)?;
     let app = fields(application)?;
     let context =
         modifier_context(value(&app, 0x2510).ok_or("Missing MAX Symmetry context matrix")?)?;
     let object_to_gizmo = prs_transform(scene, *gizmo)?.inverse()?.compose(context);
-    mirror_mesh_in_frame(mesh, object_to_gizmo, flip == 0, weld == 1, threshold)
+    mirror_mesh_in_frame(mesh, object_to_gizmo, keep_positive, weld == 1, threshold)
+}
+
+/// Bounded preview of the observed planar X direction override.
+///
+/// The stock current-format layout stores the legacy flip in slot 4 and keeps
+/// slot 9 zero. One observed alternate layout leaves every other guard the
+/// same but stores `1` in slot 9 while slot 4 is `0`; that selects the negative
+/// X half in the saved gizmo frame. This is deliberately narrow: slot 9 = 0
+/// preserves the previous flip-only behaviour exactly, both flags at once are
+/// ambiguous and rejected, and any value outside `0..=1` is rejected.
+fn symmetry_keep_positive(flip: u32, direction: u32) -> Result<bool, String> {
+    match (flip, direction) {
+        (0..=1, 0) => Ok(flip == 0),
+        (0, 1) => Ok(false),
+        (1, 1) => Err("Unsupported simultaneous MAX Symmetry flip and direction flags".into()),
+        _ => Err("Unsupported MAX Symmetry axis or mode".into()),
+    }
 }
 
 fn mirror_mesh_in_frame(
@@ -5073,6 +5095,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn symmetry_direction_override_is_narrowly_scoped() {
+        // Legacy flip-only layout keeps the previous direction.
+        assert_eq!(symmetry_keep_positive(0, 0), Ok(true));
+        assert_eq!(symmetry_keep_positive(1, 0), Ok(false));
+        // The observed alternate layout sets slot 9 with slot 4 still zero.
+        assert_eq!(symmetry_keep_positive(0, 1), Ok(false));
+        // Simultaneous flags and out-of-range values fail closed.
+        assert!(symmetry_keep_positive(1, 1).is_err());
+        assert!(symmetry_keep_positive(2, 0).is_err());
+        assert!(symmetry_keep_positive(0, 2).is_err());
     }
 
     #[test]

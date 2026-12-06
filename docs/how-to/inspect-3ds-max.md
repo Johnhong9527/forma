@@ -170,6 +170,10 @@ tilted multi-section profiles are unsupported.
 See [Autodesk's Loft path parameters](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Modeling/files/GUID-74A4B251-31F6-4661-8107-F925A3C4D859.htm)
 for the placement modes.
 
+The observed static X-axis planar direction override is supported when the
+saved slice and weld thresholds agree. The preview retains the negative X
+side in the gizmo frame and reflects it across the plane.
+
 Planar Symmetry can reconstruct an X-axis preview using the saved gizmo
 and its per-object modifier context. The converter clips and reflects
 surface triangles, shares the generated seam when welding is enabled, and

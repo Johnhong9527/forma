@@ -62,6 +62,13 @@ the two rings. The preview translates each complete ring independently,
 after checking that all offsets within that ring agree. Kept triangle
 corners retain their UVs. Edits that create or remap topology or modify
 texture channels remain unsupported.
+For a procedural Rectangle whose saved Edit Spline output is the direct
+Extrude source, the preview also accepts a move-only Edit Mesh that moves all
+four second-ring vertices into a concentric axis-aligned rectangle.
+The saved Edit Mesh and following UVW Map bounding boxes must match the
+reconstructed mesh before and after the edit, and both modifier contexts must
+be identity. Corner order, side and cap topology, positive height and matching
+corner signs are checked; other selective edits remain unsupported.
 See [Autodesk's MeshDelta reference](https://help.autodesk.com/cloudhelp/2025/ENU/MAXDEV-CPP-API-REF/class_mesh_delta.html).
 
 For Edit Poly, the converter replays the observed committed static transform

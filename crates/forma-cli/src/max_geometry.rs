@@ -2885,7 +2885,15 @@ fn require_identity_application(application: &Chunk<'_>, label: &str) -> Result<
         value(&app, 0x2510)
             .ok_or_else(|| format!("Missing {label} context matrix"))?,
     )?;
-    if context.linear != Transform::IDENTITY.linear || context.translation != Vec3::ZERO {
+    // Saved float32 values can round the identity matrix by a few ULPs.
+    const TOLERANCE: f64 = 1e-6;
+    let linear_matches = context
+        .linear
+        .iter()
+        .flatten()
+        .zip(Transform::IDENTITY.linear.iter().flatten())
+        .all(|(actual, identity)| (actual - identity).abs() <= TOLERANCE);
+    if !linear_matches || context.translation.len_sq() > TOLERANCE * TOLERANCE {
         return Err(format!("{label} context axes must be identity"));
     }
     Ok(())
@@ -2920,15 +2928,16 @@ fn bbox_close(actual: [f64; 6], saved: [f64; 6]) -> bool {
 
 /// Reconstructs the observed rectangle -> Edit Spline -> Extrude -> Edit Mesh
 /// -> UVW Map stack. The saved Edit Spline rectangle is the direct Extrude
-/// source. Only the second extrusion ring may move, and it must remain a
-/// concentric axis-aligned rectangle with the same corner signs.
+/// source. The edit either moves the complete second ring (top taper) or one
+/// complete cached XY side in both rings. In both cases the result must remain
+/// an ordered, nondegenerate axis-aligned rectangle.
 fn apply_rectangle_ring_edit(
     scene: &Scene<'_>,
     base: &Chunk<'_>,
     spline: &[u8],
     settings: &Extrude,
     application: &Chunk<'_>,
-    output_application: &Chunk<'_>,
+    output_application: Option<&Chunk<'_>>,
     mesh: &mut PolyMesh,
 ) -> Result<(), String> {
     if scene.guid(base) != Some(0x1065) {
@@ -2938,12 +2947,10 @@ fn apply_rectangle_ring_edit(
         || settings.amount <= 0.0
         || !settings.cap_start
         || !settings.cap_end
-        || !settings.uv
     {
         return Err("Unsupported rectangle Edit Mesh extrusion settings".into());
     }
     require_identity_application(application, "Edit Mesh")?;
-    require_identity_application(output_application, "UVW Map")?;
     let corners = rectangle_spline_corners(spline)?;
     if mesh.verts.len() != 8 || mesh.faces.len() != 8 {
         return Err("Rectangle Edit Mesh input must have eight vertices and eight faces".into());
@@ -2954,6 +2961,10 @@ fn apply_rectangle_ring_edit(
         .max(settings.amount.abs())
         .max(1.0);
     let tolerance = 1e-4 * span;
+    // Saved float32 offsets can carry a tiny component along the side. Keep
+    // that noise well below the geometric guards below.
+    let noise = 4e-5 * span;
+    let same_move = f64::from(f32::EPSILON) * span * 8.0;
     for index in 0..4 {
         let bottom = mesh.verts[index];
         let top = mesh.verts[index + 4];
@@ -2984,17 +2995,18 @@ fn apply_rectangle_ring_edit(
     }
 
     let delta = edit_mesh_delta(application)?;
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; 5];
     for record in &delta {
         match record.id {
             0x0100 => counts[0] += 1,
             0x0110 => counts[1] += 1,
             0x0140 => counts[2] += 1,
             0x0300 if record.payload == [2, 0, 0, 0] => counts[3] += 1,
+            0x0400 => counts[4] += 1,
             _ => return Err("Unsupported rectangle Edit Mesh delta record".into()),
         }
     }
-    if !matches!(counts, [1, 1, 1, 0 | 1])
+    if !matches!(counts, [1, 1, 1, 0 | 1, 0 | 1])
         || value(&delta, 0x0100).and_then(word) != Some(8)
         || value(&delta, 0x0110).and_then(word) != Some(12)
     {
@@ -3007,66 +3019,173 @@ fn apply_rectangle_ring_edit(
         16,
     )?;
     if rows.len() != 4 * 16 {
-        return Err("Rectangle Edit Mesh must move all four second-ring vertices".into());
+        return Err("Rectangle Edit Mesh must move exactly four cached vertices".into());
     }
-    let mut moves = [None; 4];
+    let mut moved = [None; 8];
     for row in rows.chunks_exact(16) {
         let index = word(row).ok_or("Missing rectangle Edit Mesh vertex index")? as usize;
-        let slot = index
-            .checked_sub(4)
-            .and_then(|index| moves.get_mut(index))
-            .ok_or("Rectangle Edit Mesh moves must target indices 4..7")?;
+        let slot = moved
+            .get_mut(index)
+            .ok_or("Rectangle Edit Mesh vertex index out of range")?;
         if slot.replace(mesh_point(&row[4..])?).is_some() {
             return Err("Duplicate rectangle Edit Mesh vertex index".into());
         }
     }
-    let moves = [
-        moves[0].ok_or("Missing rectangle Edit Mesh move for index 4")?,
-        moves[1].ok_or("Missing rectangle Edit Mesh move for index 5")?,
-        moves[2].ok_or("Missing rectangle Edit Mesh move for index 6")?,
-        moves[3].ok_or("Missing rectangle Edit Mesh move for index 7")?,
-    ];
-    let center = corners.iter().fold(Vec3::ZERO, |sum, point| sum + *point) / 4.0;
-    let mut top = [Vec3::ZERO; 4];
-    for index in 0..4 {
-        top[index] = mesh.verts[index + 4] + moves[index];
-    }
-    let top_z = top[0].z;
-    if top.iter().any(|point| (point.z - top_z).abs() > tolerance)
-        || top_z <= mesh.verts[0].z + tolerance
-    {
-        return Err("Rectangle Edit Mesh top ring must have a positive height".into());
-    }
-    let half_width = (top[0].x - center.x).abs();
-    let half_height = (top[0].y - center.y).abs();
-    if half_width <= tolerance || half_height <= tolerance {
-        return Err("Rectangle Edit Mesh top ring has no area".into());
-    }
-    for index in 0..4 {
-        let dx = top[index].x - center.x;
-        let dy = top[index].y - center.y;
-        let expected_x = (corners[index].x - center.x).signum();
-        let expected_y = (corners[index].y - center.y).signum();
-        if dx.signum() != expected_x
-            || dy.signum() != expected_y
-            || (dx.abs() - half_width).abs() > tolerance
-            || (dy.abs() - half_height).abs() > tolerance
+    let area = |points: &[Vec3]| -> f64 {
+        let mut twice = 0.0;
+        for index in 0..points.len() {
+            let a = points[index];
+            let b = points[(index + 1) % points.len()];
+            twice += a.x * b.y - b.x * a.y;
+        }
+        twice * 0.5
+    };
+    let mut after = mesh.verts.clone();
+
+    if moved[4..].iter().all(Option::is_some) {
+        if !settings.uv {
+            return Err("Unsupported rectangle Edit Mesh extrusion settings".into());
+        }
+        // Existing top-ring taper: all four second-ring vertices move into a
+        // smaller concentric rectangle.
+        if counts[4] != 0 {
+            return Err("Unsupported rectangle Edit Mesh delta record".into());
+        }
+        let moves = [
+            moved[4].ok_or("Missing rectangle Edit Mesh move for index 4")?,
+            moved[5].ok_or("Missing rectangle Edit Mesh move for index 5")?,
+            moved[6].ok_or("Missing rectangle Edit Mesh move for index 6")?,
+            moved[7].ok_or("Missing rectangle Edit Mesh move for index 7")?,
+        ];
+        let center = corners.iter().fold(Vec3::ZERO, |sum, point| sum + *point) / 4.0;
+        let mut top = [Vec3::ZERO; 4];
+        for index in 0..4 {
+            top[index] = mesh.verts[index + 4] + moves[index];
+        }
+        let top_z = top[0].z;
+        if top.iter().any(|point| (point.z - top_z).abs() > tolerance)
+            || top_z <= mesh.verts[0].z + tolerance
         {
+            return Err("Rectangle Edit Mesh top ring must have a positive height".into());
+        }
+        let half_width = (top[0].x - center.x).abs();
+        let half_height = (top[0].y - center.y).abs();
+        if half_width <= tolerance || half_height <= tolerance {
+            return Err("Rectangle Edit Mesh top ring has no area".into());
+        }
+        for index in 0..4 {
+            let dx = top[index].x - center.x;
+            let dy = top[index].y - center.y;
+            let expected_x = (corners[index].x - center.x).signum();
+            let expected_y = (corners[index].y - center.y).signum();
+            if dx.signum() != expected_x
+                || dy.signum() != expected_y
+                || (dx.abs() - half_width).abs() > tolerance
+                || (dy.abs() - half_height).abs() > tolerance
+            {
+                return Err(
+                    "Rectangle Edit Mesh moves must form a symmetric axis-aligned top rectangle"
+                        .into(),
+                );
+            }
+        }
+        for index in 0..4 {
+            after[index + 4] = top[index];
+        }
+        let expected_output = point_bbox(&after).ok_or("Rectangle Edit Mesh output is empty")?;
+        let output_application =
+            output_application.ok_or("Missing rectangle Edit Mesh UVW Map context")?;
+        require_identity_application(output_application, "UVW Map")?;
+        let output_bounds = application_bbox(output_application, "UVW Map")?;
+        if !bbox_close(expected_output, output_bounds) {
             return Err(
-                "Rectangle Edit Mesh moves must form a symmetric axis-aligned top rectangle".into(),
+                "Rectangle Edit Mesh output bounds do not match the saved UVW Map context".into(),
             );
         }
-    }
-    let mut after = mesh.verts.clone();
-    for index in 0..4 {
-        after[index + 4] = top[index];
-    }
-    let expected_output = point_bbox(&after).ok_or("Rectangle Edit Mesh output is empty")?;
-    let output_bounds = application_bbox(output_application, "UVW Map")?;
-    if !bbox_close(expected_output, output_bounds) {
-        return Err(
-            "Rectangle Edit Mesh output bounds do not match the saved UVW Map context".into(),
-        );
+    } else {
+        // Bounded side variant: one complete cached side [i, j, i+4, j+4]
+        // moves by one identical perpendicular offset in both rings.
+        const SIDES: [[usize; 4]; 4] = [
+            [0, 1, 4, 5],
+            [1, 2, 5, 6],
+            [2, 3, 6, 7],
+            [3, 0, 7, 4],
+        ];
+        let indices = SIDES
+            .into_iter()
+            .find(|side| side.iter().all(|&index| moved[index].is_some()))
+            .ok_or(
+                "Rectangle Edit Mesh must move the complete top ring or one complete cached side",
+            )?;
+        let offset = moved[indices[0]].ok_or("Missing rectangle Edit Mesh side move")?;
+        if indices[1..]
+            .iter()
+            .any(|&index| (moved[index].unwrap() - offset).len_sq() > same_move * same_move)
+        {
+            return Err("Rectangle Edit Mesh side moves must share one offset".into());
+        }
+        if offset.z.abs() > noise {
+            return Err("Rectangle Edit Mesh side move must preserve the extrusion height".into());
+        }
+        if let Some(record) = delta.iter().find(|record| record.id == 0x0400) {
+            let (len, bits) = edit_mesh_bitfield(record)?;
+            if len != 8
+                || (0..8).any(|index| bit_is_set(bits, index) != indices.contains(&index))
+            {
+                return Err(
+                    "Rectangle Edit Mesh vertex selection does not match the moved side".into(),
+                );
+            }
+        }
+        let a = indices[0];
+        let b = indices[1];
+        let side = corners[b] - corners[a];
+        let length = (side.x * side.x + side.y * side.y).sqrt();
+        if length <= tolerance {
+            return Err("Rectangle Edit Mesh side has no length".into());
+        }
+        let tangential = (side.x * offset.x + side.y * offset.y).abs();
+        if tangential > noise * length {
+            return Err("Rectangle Edit Mesh side move must be perpendicular to the side".into());
+        }
+        for &index in &indices {
+            after[index] = mesh.verts[index] + moved[index].unwrap();
+        }
+        // The opposite side must keep its saved positions.
+        for index in [(a + 2) % 4, (b + 2) % 4] {
+            if (after[index] - mesh.verts[index]).len_sq() > tolerance * tolerance {
+                return Err("Rectangle Edit Mesh must leave the opposite side unchanged".into());
+            }
+        }
+        let [p0, p1, p2, p3] = [after[0], after[1], after[2], after[3]];
+        let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
+        if !(near(p0.y, p1.y)
+            && near(p1.x, p2.x)
+            && near(p2.y, p3.y)
+            && near(p3.x, p0.x)
+            && p0.x > p1.x + tolerance
+            && p3.x > p2.x + tolerance
+            && p1.y > p2.y + tolerance
+            && p0.y > p3.y + tolerance)
+        {
+            return Err(
+                "Rectangle Edit Mesh side move must shrink to a nondegenerate rectangle".into(),
+            );
+        }
+        for index in 0..4 {
+            if (after[index + 4].z - after[index].z - settings.amount).abs() > tolerance {
+                return Err("Rectangle Edit Mesh side move changed the extrusion height".into());
+            }
+        }
+        let before_area = area(&corners);
+        let after_area = area(&[p0, p1, p2, p3]);
+        if after_area <= 0.0 || after_area >= before_area {
+            return Err(
+                "Rectangle Edit Mesh side move must shrink to a nondegenerate rectangle".into(),
+            );
+        }
+        // The following UVW Map bbox is projection/group space for this
+        // variant, so it is intentionally not compared with the mesh bbox.
     }
 
     apply_edit_mesh(application, mesh, true, false, None)
@@ -4592,12 +4711,14 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         let mut upper = upper;
         rectangle_edit = if edited.is_some()
             && scene.guid(base) == Some(0x1065)
-            && upper.len() == 2
+            && upper.len() >= 2
+            && upper[..upper.len() - 1].iter().all(|entry| {
+                scene
+                    .get(entry.reference)
+                    .is_ok_and(|modifier| scene.guid(modifier) == Some(0xf72b1))
+            })
             && scene
-                .get(upper[0].reference)
-                .is_ok_and(|modifier| scene.guid(modifier) == Some(0xf72b1))
-            && scene
-                .get(upper[1].reference)
+                .get(upper[upper.len() - 1].reference)
                 .is_ok_and(|modifier| scene.guid(modifier) == Some(EDIT_MESH))
         {
             extrude.zip(edited)
@@ -4743,12 +4864,22 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     apply_edit_mesh(application, mesh, stored_vertices, stored_triangles, extrusion_ring_width)
                 };
                 if let Some((settings, spline)) = rectangle_edit {
-                    let rectangle_result = upper.first()
-                        .and_then(|entry| entry.application.as_ref())
-                        .ok_or("Missing rectangle Edit Mesh UVW Map context".to_string())
-                        .and_then(|output_application| apply_rectangle_ring_edit(
-                            scene, base, spline, &settings, application, output_application, &mut mesh
-                        ));
+                    // The first UVW Map after Edit Mesh is the nearest saved
+                    // output context. Its bbox is only meaningful for the
+                    // existing top-ring variant.
+                    let output_application = upper
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|index| upper[index].application.as_ref());
+                    let rectangle_result = apply_rectangle_ring_edit(
+                        scene,
+                        base,
+                        spline,
+                        &settings,
+                        application,
+                        output_application,
+                        &mut mesh,
+                    );
                     if let Err(error) = rectangle_result {
                         apply_standard(&mut mesh).map_err(|_| error)?;
                     }
@@ -6409,6 +6540,7 @@ mod tests {
     fn rectangle_application(
         bounds: [f32; 6],
         moves: Option<&[(u32, [f32; 3])]>,
+        selection: Option<&[u8]>,
     ) -> Vec<u8> {
         let mut app = [
             max_chunk(
@@ -6427,13 +6559,22 @@ mod tests {
                 rows.extend(index.to_le_bytes());
                 rows.extend(pack_f32(&xyz));
             }
-            let delta = [
+            let mut delta = [
                 max_chunk(0x0100, &8u32.to_le_bytes(), false),
                 max_chunk(0x0110, &12u32.to_le_bytes(), false),
                 max_chunk(0x0140, &rows, false),
                 max_chunk(0x0300, &2u32.to_le_bytes(), false),
             ]
             .concat();
+            if let Some(selection) = selection {
+                let mut bits = 8u32.to_le_bytes().to_vec();
+                bits.extend(selection);
+                delta.extend(max_chunk(
+                    0x0400,
+                    &max_chunk(0x2700, &bits, false),
+                    true,
+                ));
+            }
             app.extend(max_chunk(0x2512, &max_chunk(0x4000, &delta, true), true));
         }
         max_chunk(0x2500, &app, true)
@@ -6444,13 +6585,14 @@ mod tests {
         input_bounds: [f32; 6],
         output_bounds: [f32; 6],
         moves: &[(u32, [f32; 3])],
+        selection: Option<&[u8]>,
     ) -> Result<PolyMesh, String> {
         let settings = Extrude {
             amount: 25.0,
             segments: 1,
             cap_start: true,
             cap_end: true,
-            uv: true,
+            uv: selection.is_none(),
         };
         let mut mesh = extrude_splines(spline_contours(spline)?, &settings)?;
         let base_bytes = [];
@@ -6467,8 +6609,8 @@ mod tests {
             }],
             classes: &classes,
         };
-        let edit_bytes = rectangle_application(input_bounds, Some(moves));
-        let output_bytes = rectangle_application(output_bounds, None);
+        let edit_bytes = rectangle_application(input_bounds, Some(moves), selection);
+        let output_bytes = rectangle_application(output_bounds, None, None);
         let edit = chunks(&edit_bytes)?.remove(0);
         let output = chunks(&output_bytes)?.remove(0);
         apply_rectangle_ring_edit(
@@ -6477,7 +6619,7 @@ mod tests {
             spline,
             &settings,
             &edit,
-            &output,
+            Some(&output),
             &mut mesh,
         )?;
         Ok(mesh)
@@ -6500,6 +6642,7 @@ mod tests {
             [-20.0, -20.0, 0.0, 20.0, 20.0, 25.0],
             [-20.0, -20.0, 0.0, 20.0, 20.0, 20.0],
             &moves,
+            None,
         )
         .unwrap();
         let base = [(20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0), (20.0, -20.0)];
@@ -6512,6 +6655,65 @@ mod tests {
             assert!((mesh.verts[index + 4].y - top[index].1).abs() < 1e-6);
             assert!((mesh.verts[index + 4].z - 20.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn rectangle_edit_mesh_reconstructs_one_cached_side_move() {
+        let spline = rectangle_edit_spline(
+            &[(10.0, 20.0), (-10.0, 20.0), (-10.0, -20.0), (10.0, -20.0)],
+            0.0,
+        );
+        let moves = [
+            (0, [0.0, -3.0, 0.0]),
+            (1, [0.0, -3.0, 0.0]),
+            (4, [0.0, -3.0, 0.0]),
+            (5, [0.0, -3.0, 0.0]),
+        ];
+        let mesh = rectangle_edit_result(
+            &spline,
+            [-10.0, -20.0, 0.0, 10.0, 20.0, 25.0],
+            // The following UVW context is projection/group space here.
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &moves,
+            Some(&[0x33]),
+        )
+        .unwrap();
+        for index in [0, 1] {
+            assert!((mesh.verts[index].y - 17.0).abs() < 1e-6);
+            assert!((mesh.verts[index + 4].y - 17.0).abs() < 1e-6);
+            assert!(mesh.verts[index].z.abs() < 1e-6);
+            assert!((mesh.verts[index + 4].z - 25.0).abs() < 1e-6);
+        }
+        for index in [2, 3] {
+            assert!((mesh.verts[index].y + 20.0).abs() < 1e-6);
+            assert!((mesh.verts[index + 4].y + 20.0).abs() < 1e-6);
+        }
+        assert!((mesh.verts[0].x - 10.0).abs() < 1e-6);
+        assert!((mesh.verts[1].x + 10.0).abs() < 1e-6);
+        assert!((mesh.verts[4].x - 10.0).abs() < 1e-6);
+        assert!((mesh.verts[5].x + 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rectangle_edit_mesh_rejects_a_flipped_side_move() {
+        let spline = rectangle_edit_spline(
+            &[(10.0, 20.0), (-10.0, 20.0), (-10.0, -20.0), (10.0, -20.0)],
+            0.0,
+        );
+        let moves = [
+            (0, [0.0, -43.0, 0.0]),
+            (1, [0.0, -43.0, 0.0]),
+            (4, [0.0, -43.0, 0.0]),
+            (5, [0.0, -43.0, 0.0]),
+        ];
+        assert!(rectangle_edit_result(
+            &spline,
+            [-10.0, -20.0, 0.0, 10.0, 20.0, 25.0],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &moves,
+            Some(&[0x33]),
+        )
+        .is_err());
     }
 
     #[test]
@@ -6531,6 +6733,7 @@ mod tests {
             [-20.0, -20.0, 0.0, 20.0, 20.0, 25.0],
             [-20.0, -20.0, 0.0, 20.0, 20.0, 21.0],
             &moves,
+            None,
         )
         .is_err());
         let reversed = rectangle_edit_spline(
@@ -6542,6 +6745,7 @@ mod tests {
             [-20.0, -20.0, 0.0, 20.0, 20.0, 25.0],
             [-20.0, -20.0, 0.0, 20.0, 20.0, 20.0],
             &moves,
+            None,
         )
         .is_err());
     }

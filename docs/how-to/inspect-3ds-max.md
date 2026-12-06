@@ -63,11 +63,20 @@ after checking that all offsets within that ring agree. Kept triangle
 corners retain their UVs. Edits that create or remap topology or modify
 texture channels remain unsupported.
 For a procedural Rectangle whose saved Edit Spline output is the direct
-Extrude source, the preview also accepts a move-only Edit Mesh that moves all
-four second-ring vertices into a concentric axis-aligned rectangle.
-The saved Edit Mesh and following UVW Map bounding boxes must match the
-reconstructed mesh before and after the edit, and both modifier contexts must
-be identity. Corner order, side and cap topology, positive height and matching
+Extrude source, the preview also accepts a move-only Edit Mesh that either
+moves all four second-ring vertices into a concentric axis-aligned rectangle
+or moves one complete saved XY side in both rings. A side move must use the
+known cached indices `[i, j, i+4, j+4]`, apply one identical offset
+perpendicular to that side within saved float tolerance, keep the opposite
+side unchanged, and leave a smaller nondegenerate rectangle without changing
+the extrusion height. Side moves work whether Extrude generates UVs or leaves
+that to the following UVW Map modifiers. A saved `0x0400` vertex-selection mask is accepted only
+when its eight-vertex bitfield exactly matches those four indices. The saved
+Edit Mesh input bounding box must match the reconstructed mesh, and the Edit
+Mesh context must be identity. For the top-ring variant the nearest following
+UVW Map bounding box is also checked; for the side variant that context is
+often projection or group space and is deliberately not compared with the
+mesh bbox. Corner order, side and cap topology, positive height and matching
 corner signs are checked; other selective edits remain unsupported.
 See [Autodesk's MeshDelta reference](https://help.autodesk.com/cloudhelp/2025/ENU/MAXDEV-CPP-API-REF/class_mesh_delta.html).
 

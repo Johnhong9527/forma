@@ -203,6 +203,21 @@ projections and animated mapping parameters produce warnings and preserve
 the last computed coordinates. Source materials and textures are skipped.
 The existing .max input and an existing output path are preserved.
 
+Unwrap UVW (`0x72ba4e1f02df2e3a`) is not decoded yet. A narrow compatibility
+path accepts it only on a procedural Rectangle plus Extrude stack whose
+top-to-bottom modifier order exactly matches one of four observed patterns:
+
+- `[UVW Map, Unwrap, UVW Map, Extrude]`
+- `[UVW Map, Unwrap, UVW Map, FFD 2x2x2, Extrude]`
+- `[UVW Map, Unwrap, FFD 2x2x2, UVW Map, Extrude]`
+- `[UVW Map, Unwrap, FFD 2x2x2, UVW Map, FFD 2x2x2, Extrude]`
+
+The final UVW Map must use the observed `0x2510` (52-byte context), `0x2511`
+(24-byte bounds) and `0x2513` (whole-object `0x40000`) application chunks with
+no `0x2512` or unknown chunks. Its read and apply must both succeed; otherwise
+the object is rejected instead of keeping stale or Unwrap-derived UVs.
+Intermediate UVW Maps and all other stacks retain the warning behavior.
+
 ## Verify an existing GLB
 
 ```sh

@@ -1982,6 +1982,12 @@ fn apply_taper(
 const FFD_2X2X2: u64 = 0x2cd10bd021325596;
 const FFD_3X3X3: u64 = 0x2cd10bd921325596;
 const FFD_4X4X4: u64 = 0x2cd10bd821325596;
+const RECTANGLE: u64 = 0x1065;
+const EXTRUDE_MODIFIER: u64 = 0xa0;
+const UVW_MAP: u64 = 0xf72b1;
+// This Unwrap UVW version stores native data that this converter cannot
+// decode yet. A final whole-object UVW Map can regenerate every corner.
+const UNWRAP_UVW: u64 = 0x72ba4e1f02df2e3a;
 
 fn ffd_basis(size: usize, t: f64) -> [f64; 4] {
     let u = 1.0 - t;
@@ -2313,6 +2319,46 @@ impl UvwMap {
         }
         Ok(())
     }
+}
+
+const UVW_MAP_CONTEXT: u16 = 0x2510;
+const UVW_MAP_BOUNDS: u16 = 0x2511;
+const UVW_MAP_WHOLE_OBJECT: u16 = 0x2513;
+const UVW_MAP_CONTEXT_BYTES: usize = 52;
+const UVW_MAP_BOUNDS_BYTES: usize = 24;
+const UVW_MAP_WHOLE_OBJECT_FLAG: u32 = 0x40000;
+
+/// The only saved whole-object UVW Map application seen so far contains an
+/// context matrix, a bounding box and the observed scope flag. Any
+/// subobject selection (0x2512) or extra chunk needs a native comparison.
+fn require_whole_object_uvw_application(application: &Chunk<'_>) -> Result<(), String> {
+    let app = fields(application)?;
+    let [context, bounds, scope] = app.as_slice() else {
+        return Err("Unsupported MAX UVW Map application context".into());
+    };
+    if context.id != UVW_MAP_CONTEXT
+        || context.is_container
+        || context.payload.len() != UVW_MAP_CONTEXT_BYTES
+        || bounds.id != UVW_MAP_BOUNDS
+        || bounds.is_container
+        || bounds.payload.len() != UVW_MAP_BOUNDS_BYTES
+        || scope.id != UVW_MAP_WHOLE_OBJECT
+        || scope.is_container
+        || scope.payload != UVW_MAP_WHOLE_OBJECT_FLAG.to_le_bytes().as_slice()
+    {
+        return Err("Unsupported MAX UVW Map application context".into());
+    }
+    Ok(())
+}
+
+fn apply_whole_object_uvw_map(
+    scene: &Scene<'_>,
+    modifier: &Chunk<'_>,
+    application: &Chunk<'_>,
+    mesh: &mut PolyMesh,
+) -> Result<(), String> {
+    require_whole_object_uvw_application(application)?;
+    UvwMap::read(scene, modifier, application)?.apply(mesh)
 }
 
 fn counted_rows(data: &[u8], width: usize) -> Result<&[u8], String> {
@@ -3330,6 +3376,45 @@ fn circle_end_shift(delta: &[Chunk<'_>], samples: u32) -> Result<f64, String> {
 struct StackModifier<'a> {
     reference: u32,
     application: Option<Chunk<'a>>,
+}
+
+/// The stack is top-first. Unwrap UVW cannot be decoded yet, but in these
+/// exact Rectangle/Extrude stacks the following whole-object UVW Map replaces
+/// every corner, so skipping the Unwrap is safe. No other stack may defer it.
+fn deferred_unwrap_uvw_map(
+    scene: &Scene<'_>,
+    base: &Chunk<'_>,
+    stack: &[StackModifier<'_>],
+) -> bool {
+    const PATTERNS: [&[u64]; 4] = [
+        &[UVW_MAP, UNWRAP_UVW, UVW_MAP, EXTRUDE_MODIFIER],
+        &[UVW_MAP, UNWRAP_UVW, UVW_MAP, FFD_2X2X2, EXTRUDE_MODIFIER],
+        &[UVW_MAP, UNWRAP_UVW, FFD_2X2X2, UVW_MAP, EXTRUDE_MODIFIER],
+        &[
+            UVW_MAP,
+            UNWRAP_UVW,
+            FFD_2X2X2,
+            UVW_MAP,
+            FFD_2X2X2,
+            EXTRUDE_MODIFIER,
+        ],
+    ];
+    if scene.guid(base) != Some(RECTANGLE) || !(4..=6).contains(&stack.len()) {
+        return false;
+    }
+    let has_guid = |entry: &StackModifier<'_>, guid| {
+        scene
+            .get(entry.reference)
+            .is_ok_and(|record| scene.guid(record) == Some(guid))
+    };
+    has_guid(&stack[1], UNWRAP_UVW)
+        && PATTERNS.iter().any(|pattern| {
+            pattern.len() == stack.len()
+                && stack
+                    .iter()
+                    .zip(*pattern)
+                    .all(|(entry, &guid)| has_guid(entry, guid))
+        })
 }
 
 const EDIT_POLY: u64 = 0x71a075b779aa6e1d;
@@ -4656,7 +4741,7 @@ fn radial_line_stack(scene: &Scene<'_>, stack: &[StackModifier<'_>]) -> bool {
         || (stack.len() == 1
             && scene
                 .get(stack[0].reference)
-                .is_ok_and(|modifier| scene.guid(modifier) == Some(0xf72b1)))
+                .is_ok_and(|modifier| scene.guid(modifier) == Some(UVW_MAP)))
 }
 
 fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Result<Part, String> {
@@ -4672,6 +4757,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         .compose(pivot(node)?);
 
     let (base, stack) = modifier_stack(scene, object)?;
+    let deferred_unwrap = deferred_unwrap_uvw_map(scene, base, &stack);
     let stack = stack.as_slice();
     let mut extrusion_ring_width = None;
     let mut rectangle_edit = None;
@@ -4835,7 +4921,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     let mut edited_material = false;
     let mut used_symmetry = false;
     let mut drop_exact_zero_area = false;
-    for entry in upper.iter().rev() {
+    for (stack_index, entry) in upper.iter().enumerate().rev() {
         let smoothing_before = mesh.faces.iter().any(|face| face.smoothing.is_some());
         let modifier = scene.get(entry.reference)?;
         match scene.guid(modifier) {
@@ -4923,15 +5009,24 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                 edited_material |=
                     apply_edit_poly(modifier, application, &mut mesh, stored_poly_order)?;
             }
-            Some(0xf72b1) => {
-                let result = entry
+            // The guarded Rectangle/Extrude path can skip Unwrap UVW: it only
+            // changes UVs, and the final top UVW Map replaces every corner.
+            Some(UNWRAP_UVW) if deferred_unwrap => {}
+            Some(UVW_MAP) => {
+                let application = entry
                     .application
                     .as_ref()
-                    .ok_or_else(|| "missing matching modifier context".to_string())
-                    .and_then(|application| UvwMap::read(scene, modifier, application))
-                    .and_then(|mapping| mapping.apply(&mut mesh));
-                if let Err(error) = result {
-                    eprintln!("WARNING: {name}: UVW Map skipped: {error}");
+                    .ok_or_else(|| "missing matching modifier context".to_string());
+                if stack_index == 0 && deferred_unwrap {
+                    let application = application?;
+                    apply_whole_object_uvw_map(scene, modifier, application, &mut mesh)?;
+                } else {
+                    let result = application
+                        .and_then(|application| UvwMap::read(scene, modifier, application))
+                        .and_then(|mapping| mapping.apply(&mut mesh));
+                    if let Err(error) = result {
+                        eprintln!("WARNING: {name}: UVW Map skipped: {error}");
+                    }
                 }
             }
             _ => {
@@ -6567,6 +6662,55 @@ mod tests {
             .collect()
     }
 
+    fn inline_parameter(slot: u32, bits: u32) -> Vec<u8> {
+        max_chunk(
+            2,
+            &[
+                max_chunk(3, &slot.to_le_bytes(), false),
+                max_chunk(0x0100, &bits.to_le_bytes(), false),
+            ]
+            .concat(),
+            true,
+        )
+    }
+
+    fn uvw_map_parameters(channel: u32) -> Vec<u8> {
+        [
+            (0, 0u32),
+            (1, 1.0f32.to_bits()),
+            (2, 1.0f32.to_bits()),
+            (4, 0),
+            (5, 0),
+            (8, channel),
+            (9, 1.0f32.to_bits()),
+            (10, 1.0f32.to_bits()),
+            (12, 2),
+        ]
+        .into_iter()
+        .map(|(slot, bits)| inline_parameter(slot, bits))
+        .collect::<Vec<_>>()
+        .concat()
+    }
+
+    fn whole_object_application() -> Vec<u8> {
+        max_chunk(
+            0x2500,
+            &[
+                max_chunk(
+                    0x2510,
+                    &pack_f32(&[
+                        1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                    ]),
+                    false,
+                ),
+                max_chunk(0x2511, &pack_f32(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]), false),
+                max_chunk(0x2513, &0x40000u32.to_le_bytes(), false),
+            ]
+            .concat(),
+            true,
+        )
+    }
+
     fn rectangle_edit_spline(corners: &[(f32, f32)], z: f32) -> Vec<u8> {
         let mut packed = Vec::new();
         for &(x, y) in corners {
@@ -7339,5 +7483,226 @@ mod tests {
                 assert!((uv[1] - (0.5 - point.y) as f32).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn deferred_unwrap_requires_the_exact_rectangle_extrude_patterns() {
+        let classes = [
+            Class {
+                name: "Rectangle".into(),
+                guid: Some(RECTANGLE),
+                super_id: None,
+            },
+            Class {
+                name: "Extrude".into(),
+                guid: Some(EXTRUDE_MODIFIER),
+                super_id: None,
+            },
+            Class {
+                name: "UVW Map".into(),
+                guid: Some(UVW_MAP),
+                super_id: None,
+            },
+            Class {
+                name: "Unwrap UVW".into(),
+                guid: Some(UNWRAP_UVW),
+                super_id: None,
+            },
+            Class {
+                name: "FFD 2x2x2".into(),
+                guid: Some(FFD_2X2X2),
+                super_id: None,
+            },
+            Class {
+                name: "Circle".into(),
+                guid: Some(0x1999),
+                super_id: None,
+            },
+        ];
+        let records = (0..classes.len() as u16)
+            .map(|id| Chunk {
+                id,
+                payload: &[],
+                is_container: true,
+            })
+            .collect::<Vec<_>>();
+        let scene = Scene {
+            records,
+            classes: &classes,
+        };
+        let stack = |references: &[u32]| {
+            references
+                .iter()
+                .copied()
+                .map(|reference| StackModifier {
+                    reference,
+                    application: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let rectangle = &scene.records[0];
+
+        for pattern in [
+            vec![2, 3, 2, 1],
+            vec![2, 3, 2, 4, 1],
+            vec![2, 3, 4, 2, 1],
+            vec![2, 3, 4, 2, 4, 1],
+        ] {
+            assert!(deferred_unwrap_uvw_map(&scene, rectangle, &stack(&pattern)));
+        }
+
+        assert!(!deferred_unwrap_uvw_map(
+            &scene,
+            rectangle,
+            &stack(&[2, 2, 1])
+        ));
+        assert!(!deferred_unwrap_uvw_map(
+            &scene,
+            &scene.records[5],
+            &stack(&[2, 3, 2, 1])
+        ));
+        assert!(!deferred_unwrap_uvw_map(
+            &scene,
+            rectangle,
+            &stack(&[3, 2, 1])
+        ));
+        assert!(!deferred_unwrap_uvw_map(
+            &scene,
+            rectangle,
+            &stack(&[2, 3, 2, 4])
+        ));
+        assert!(!deferred_unwrap_uvw_map(
+            &scene,
+            rectangle,
+            &stack(&[2, 3, 4, 1])
+        ));
+    }
+
+    #[test]
+    fn whole_object_uvw_application_rejects_subobject_or_unknown_chunks() {
+        let context = max_chunk(
+            0x2510,
+            &pack_f32(&[
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+            ]),
+            false,
+        );
+        let bounds = max_chunk(0x2511, &pack_f32(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]), false);
+        let scope = max_chunk(0x2513, &0x40000u32.to_le_bytes(), false);
+        let check = |parts: Vec<Vec<u8>>| {
+            let bytes = max_chunk(0x2500, &parts.concat(), true);
+            let application = chunks(&bytes).unwrap().remove(0);
+            require_whole_object_uvw_application(&application)
+        };
+
+        assert!(check(vec![context.clone(), bounds.clone(), scope.clone()]).is_ok());
+        assert!(check(vec![
+            context.clone(),
+            max_chunk(0x2512, &[], false),
+            bounds.clone(),
+            scope.clone(),
+        ])
+        .is_err());
+        assert!(check(vec![
+            context.clone(),
+            bounds.clone(),
+            scope.clone(),
+            max_chunk(0x9999, &[], false),
+        ])
+        .is_err());
+        assert!(check(vec![
+            context.clone(),
+            bounds.clone(),
+            max_chunk(0x2513, &0x40001u32.to_le_bytes(), false),
+        ])
+        .is_err());
+        assert!(check(vec![
+            max_chunk(0x2510, &[0; 51], false),
+            bounds.clone(),
+            scope.clone(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn guarded_unwrap_final_map_overwrites_stale_corner_uvs_and_fails_closed() {
+        let classes = [
+            Class {
+                name: "UVW Map".into(),
+                guid: Some(UVW_MAP),
+                super_id: None,
+            },
+            Class {
+                name: "UVW Map parameters".into(),
+                guid: Some(0x0008),
+                super_id: None,
+            },
+        ];
+        let modifier = max_chunk(
+            0x2034,
+            &[u32::MAX, 1]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            false,
+        );
+        let application_bytes = whole_object_application();
+        let application = chunks(&application_bytes).unwrap().remove(0);
+        let stale = [[9.0f32, 9.0f32], [9.0, 9.0], [9.0, 9.0]];
+        let mut mesh = PolyMesh::new();
+        for point in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 4.0, 0.0),
+        ] {
+            mesh.add_vert(point);
+        }
+        mesh.add_face(vec![0, 1, 2], 0, None);
+        mesh.faces[0].uvs = stale.to_vec();
+
+        let parameters = uvw_map_parameters(0);
+        let scene = Scene {
+            records: vec![
+                Chunk {
+                    id: 0,
+                    payload: &modifier,
+                    is_container: true,
+                },
+                Chunk {
+                    id: 1,
+                    payload: &parameters,
+                    is_container: true,
+                },
+            ],
+            classes: &classes,
+        };
+        apply_whole_object_uvw_map(&scene, &scene.records[0], &application, &mut mesh).unwrap();
+        assert_eq!(mesh.faces[0].uvs, [[0.5, 0.5], [-1.5, 0.5], [0.5, 4.5]]);
+
+        let bad_parameters = uvw_map_parameters(2);
+        let bad_scene = Scene {
+            records: vec![
+                Chunk {
+                    id: 0,
+                    payload: &modifier,
+                    is_container: true,
+                },
+                Chunk {
+                    id: 1,
+                    payload: &bad_parameters,
+                    is_container: true,
+                },
+            ],
+            classes: &classes,
+        };
+        mesh.faces[0].uvs = stale.to_vec();
+        assert!(apply_whole_object_uvw_map(
+            &bad_scene,
+            &bad_scene.records[0],
+            &application,
+            &mut mesh,
+        )
+        .is_err());
+        assert_eq!(mesh.faces[0].uvs, stale);
     }
 }

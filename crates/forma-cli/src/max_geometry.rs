@@ -1306,7 +1306,11 @@ fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String
         return Err("Unsupported Bevel parameter block".into());
     }
     let slots = inline_parameters::<18>(params)?;
-    if slots[2] != Some(0) || slots[3] != Some(0) || slots[4] != Some(1) || slots[7] != Some(0) {
+    // Curved Sides uses Bezier interpolation between user levels, so a single
+    // segment inserts no interpolated rings and the saved endpoint rings are
+    // kept exactly as they are for straight interpolation.
+    let supported_sides = matches!(slots[3], Some(0 | 1)) && slots[4] == Some(1);
+    if slots[2] != Some(0) || !supported_sides || slots[7] != Some(0) {
         return Err(
             "Unsupported Bevel cap type, side interpolation, segments or intersection mode".into(),
         );
@@ -5738,6 +5742,73 @@ mod tests {
         }
         settings.levels[1].1 = -5.0;
         assert!(mesh_for_bevel(vec![points], &settings).is_err());
+    }
+
+    #[test]
+    fn bevel_accepts_legacy_curved_sides_only_with_one_segment() {
+        fn bevel_from_slots(slots: &[u32]) -> Result<Bevel, String> {
+            let payloads = [
+                max_chunk(0x2034, &1_u32.to_le_bytes(), false),
+                legacy_params_payload(slots),
+            ];
+            let classes = [
+                Class {
+                    name: "Bevel".into(),
+                    guid: Some(0x7f9e00001017),
+                    super_id: None,
+                },
+                Class {
+                    name: "ParamBlock".into(),
+                    guid: Some(8),
+                    super_id: Some(8),
+                },
+            ];
+            let scene = line_scene(&payloads, &classes);
+            bevel_settings(&scene, &scene.records[0])
+        }
+
+        let linear = [
+            1,
+            1,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            0.25_f32.to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut curved = linear;
+        curved[3] = 1;
+        let outline = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .to_vec();
+        let linear_mesh =
+            mesh_for_bevel(vec![outline.clone()], &bevel_from_slots(&linear).unwrap()).unwrap();
+        let curved_mesh =
+            mesh_for_bevel(vec![outline], &bevel_from_slots(&curved).unwrap()).unwrap();
+        assert_eq!(curved_mesh.verts, linear_mesh.verts);
+        assert_eq!(curved_mesh.faces.len(), linear_mesh.faces.len());
+        for (curved_face, linear_face) in curved_mesh.faces.iter().zip(&linear_mesh.faces) {
+            assert_eq!(curved_face.verts, linear_face.verts);
+            assert_eq!(curved_face.uvs, linear_face.uvs);
+        }
+
+        let mut multiple = curved;
+        multiple[4] = 2;
+        assert!(bevel_from_slots(&multiple).is_err());
+        let mut unknown = curved;
+        unknown[3] = 2;
+        assert!(bevel_from_slots(&unknown).is_err());
     }
 
     #[test]

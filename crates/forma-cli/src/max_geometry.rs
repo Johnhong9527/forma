@@ -3239,9 +3239,17 @@ fn sweep_loft(
     steps: usize,
     caps: [bool; 2],
 ) -> Result<PolyMesh, String> {
-    let [start, end] = path else {
-        return Err("Unsupported MAX Loft path with multiple spline segments".into());
+    let parameters = if path.len() == 2 {
+        (0..=steps)
+            .map(|i| (0.0, i as f64 / steps as f64))
+            .collect()
+    } else {
+        loft_path_parameters(path, steps, &[])?
     };
+    let steps = parameters.len() - 1;
+    if section.len().saturating_mul(parameters.len()) > 500_000 {
+        return Err("MAX Loft sections exceed the mesh budget".into());
+    }
     let mut mesh = mesh_for_profiles(
         vec![section],
         &Extrude {
@@ -3260,9 +3268,8 @@ fn sweep_loft(
     place_loft_rings(
         &mut mesh,
         width,
-        *start,
-        *end,
-        (0..=steps).map(|i| i as f64 / steps as f64),
+        path,
+        parameters.into_iter().map(|(_, t)| t),
     )?;
     Ok(mesh)
 }
@@ -3283,16 +3290,27 @@ fn loft_path_point(start: Knot, end: Knot, t: f64) -> (Vec3, Vec3) {
     }
 }
 
+fn loft_chain_point(path: &[Knot], parameter: f64) -> (Vec3, Vec3) {
+    let segment = (parameter as usize).min(path.len() - 2);
+    let t = parameter - segment as f64;
+    let (center, tangent) = loft_path_point(path[segment], path[segment + 1], t);
+    if t == 0.0 && segment > 0 {
+        let (_, incoming) = loft_path_point(path[segment - 1], path[segment], 1.0);
+        // Use the bisector at an authored knot so the same ring joins both spans.
+        return (center, incoming.normalized() + tangent.normalized());
+    }
+    (center, tangent)
+}
+
 fn place_loft_rings(
     mesh: &mut PolyMesh,
     width: usize,
-    start: Knot,
-    end: Knot,
+    path: &[Knot],
     parameters: impl IntoIterator<Item = f64>,
 ) -> Result<(), String> {
     let mut previous = None;
     for (ring, t) in mesh.verts.chunks_exact_mut(width).zip(parameters) {
-        let (center, tangent) = loft_path_point(start, end, t);
+        let (center, tangent) = loft_chain_point(path, t);
         if tangent.len_sq() <= 1e-16 {
             return Err("Degenerate MAX Loft path tangent".into());
         }
@@ -3320,24 +3338,39 @@ fn place_loft_rings(
 // Saved section positions are normalized distances, so resolve them against
 // the length of the cubic rather than treating them as Bézier parameters.
 fn loft_path_parameters(
-    start: Knot,
-    end: Knot,
+    path: &[Knot],
     steps: usize,
     keys: &[f64],
 ) -> Result<Vec<(f64, f64)>, String> {
-    const SAMPLES: usize = 256;
-    let mut lengths = [0.0; SAMPLES + 1];
-    let mut previous = start.point;
-    for i in 1..=SAMPLES {
-        let (point, _) = loft_path_point(start, end, i as f64 / SAMPLES as f64);
-        lengths[i] = lengths[i - 1] + (point - previous).len();
-        previous = point;
+    const SAMPLES_PER_SPAN: usize = 256;
+    let spans = path
+        .len()
+        .checked_sub(1)
+        .filter(|n| (1..=64).contains(n))
+        .ok_or("Unsupported MAX Loft path segment count")?;
+    let samples = spans * SAMPLES_PER_SPAN;
+    let mut lengths = vec![0.0; samples + 1];
+    let mut positions = Vec::with_capacity(spans * steps + keys.len() + 1);
+    let mut previous = path[0].point;
+    for (span, pair) in path.windows(2).enumerate() {
+        let (start, end) = (pair[0], pair[1]);
+        for step in 1..=SAMPLES_PER_SPAN {
+            let i = span * SAMPLES_PER_SPAN + step;
+            let (point, _) = loft_path_point(start, end, step as f64 / SAMPLES_PER_SPAN as f64);
+            lengths[i] = lengths[i - 1] + (point - previous).len();
+            previous = point;
+        }
     }
-    let total = lengths[SAMPLES];
+    let total = lengths[samples];
     if !total.is_finite() || total <= 1e-8 || lengths.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("Degenerate MAX Loft path".into());
     }
-    let mut positions: Vec<_> = (0..=steps).map(|i| i as f64 / steps as f64).collect();
+    for span in 0..spans {
+        let from = lengths[span * SAMPLES_PER_SPAN] / total;
+        let to = lengths[(span + 1) * SAMPLES_PER_SPAN] / total;
+        positions.extend((0..steps).map(|i| from + (to - from) * i as f64 / steps as f64));
+    }
+    positions.push(1.0);
     positions.extend_from_slice(keys);
     positions.sort_by(f64::total_cmp);
     positions.dedup();
@@ -3347,10 +3380,22 @@ fn loft_path_parameters(
             let target = position * total;
             let upper = lengths
                 .partition_point(|&length| length < target)
-                .clamp(1, SAMPLES);
+                .clamp(1, samples);
             let lower = upper - 1;
             let fraction = (target - lengths[lower]) / (lengths[upper] - lengths[lower]);
-            (position, (lower as f64 + fraction) / SAMPLES as f64)
+            // Ratios round-trip through normalized arc length. Snap a sample
+            // at a stored knot to its exact segment boundary before framing.
+            let parameter = (lower as f64 + fraction) / SAMPLES_PER_SPAN as f64;
+            let knot = parameter.round() as usize;
+            let exact_boundary = position == lengths[knot * SAMPLES_PER_SPAN] / total;
+            (
+                position,
+                if exact_boundary {
+                    knot as f64
+                } else {
+                    parameter
+                },
+            )
         })
         .collect())
 }
@@ -3365,23 +3410,52 @@ fn loft_section_interval(keys: &[f64], position: f64) -> (usize, usize, f64) {
     }
 }
 
+struct LoftSectionKey {
+    position: f64,
+    section: usize,
+    placement: Transform,
+}
+
+fn loft_placement(fields: &[Chunk<'_>]) -> Result<(Transform, Vec3), String> {
+    let transform = chunks(value(fields, 0x03ed).ok_or("Missing MAX Loft placement adjustment")?)?;
+    let transform =
+        saved_matrix3(value(&transform, 0x03e8).ok_or("Missing MAX Loft placement matrix")?)?;
+    let [x, y, z] = floats(value(fields, 0x03fc).ok_or("Missing MAX Loft placement offset")?)?
+        .try_into()
+        .map_err(|_| "Invalid MAX Loft placement offset size")?;
+    Ok((transform, Vec3::new(x, y, z)))
+}
+
+fn supported_loft_section_frame(frame: Transform, single_section: bool) -> bool {
+    let [x, y, z] = frame.linear.map(|[x, y, z]| Vec3::new(x, y, z));
+    if x.x * y.y - x.y * y.x <= 1e-6 || frame.translation.z.abs() > 1e-6 {
+        return false;
+    }
+    if x.z.abs() <= 1e-6 && y.z.abs() <= 1e-6 && (z - Vec3::new(0.0, 0.0, 1.0)).len() <= 1e-6 {
+        return true;
+    }
+    single_section
+        && [x, y, z]
+            .iter()
+            .all(|axis| (axis.len_sq() - 1.0).abs() <= 1e-5)
+        && x.dot(y).abs() <= 1e-5
+        && (x.cross(y) - z).len() <= 1e-5
+}
+
 fn sweep_loft_sections(
     sections: &[(Vec<Knot>, Transform)],
-    keys: &[(f64, usize)],
+    keys: &[LoftSectionKey],
     path: &[Knot],
     shape_steps: usize,
     path_steps: usize,
     caps: [bool; 2],
 ) -> Result<PolyMesh, String> {
-    let [start, end] = path else {
-        return Err("Unsupported MAX Loft path with multiple spline segments".into());
-    };
     let count = sections[0].0.len();
     if count < 3 || sections.iter().any(|(section, _)| section.len() != count) {
         return Err("Unsupported MAX Loft sections with different knot counts".into());
     }
-    let key_positions: Vec<_> = keys.iter().map(|&(position, _)| position).collect();
-    let parameters = loft_path_parameters(*start, *end, path_steps, &key_positions)?;
+    let key_positions: Vec<_> = keys.iter().map(|key| key.position).collect();
+    let parameters = loft_path_parameters(path, path_steps, &key_positions)?;
     let samples: Vec<_> = (0..count)
         .map(|i| {
             if sections.iter().all(|(section, _)| {
@@ -3425,9 +3499,18 @@ fn sweep_loft_sections(
                 .collect()
         })
         .collect();
-    let first = vec![profiles[keys[0].1].clone()];
+    let placed_profiles: Vec<Vec<_>> = keys
+        .iter()
+        .map(|key| {
+            profiles[key.section]
+                .iter()
+                .map(|&point| key.placement.apply(point))
+                .collect()
+        })
+        .collect();
+    let first = vec![placed_profiles[0].clone()];
     let layout = classify_profiles(&first)?;
-    for profile in &profiles {
+    for profile in &placed_profiles {
         let section = classify_profiles(std::slice::from_ref(profile))?;
         if section.areas[0].signum() != layout.areas[0].signum() {
             return Err("Unsupported MAX Loft section winding mismatch".into());
@@ -3438,9 +3521,9 @@ fn sweep_loft_sections(
         .map(|&(position, _)| {
             let (left, right, weight) = loft_section_interval(&key_positions, position);
             vec![
-                profiles[keys[left].1]
+                placed_profiles[left]
                     .iter()
-                    .zip(&profiles[keys[right].1])
+                    .zip(&placed_profiles[right])
                     .map(|(&a, &b)| a.lerp(b, weight))
                     .collect(),
             ]
@@ -3461,8 +3544,7 @@ fn sweep_loft_sections(
     place_loft_rings(
         &mut mesh,
         width,
-        *start,
-        *end,
+        path,
         parameters.into_iter().map(|(_, t)| t),
     )?;
     Ok(mesh)
@@ -3493,18 +3575,12 @@ fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> 
         .checked_add(1)
         .filter(|&n| n <= 128)
         .ok_or("Unsupported MAX Loft path steps")?;
-    let has_identity_frame = |fields: &[Chunk<'_>]| -> Result<bool, String> {
-        let transform =
-            chunks(value(fields, 0x03ed).ok_or("Missing MAX Loft placement adjustment")?)?;
-        let transform =
-            saved_matrix3(value(&transform, 0x03e8).ok_or("Missing MAX Loft placement matrix")?)?;
-        let offset = floats(value(fields, 0x03fc).ok_or("Missing MAX Loft placement offset")?)?;
-        Ok(transform.linear == Transform::IDENTITY.linear
-            && transform.translation == Vec3::ZERO
-            && offset == [0.0; 3])
-    };
     let frame = chunks(value(&parts, 0x0974).ok_or("Missing MAX Loft path frame")?)?;
-    if !has_identity_frame(&frame)? {
+    let (adjustment, offset) = loft_placement(&frame)?;
+    if adjustment.linear != Transform::IDENTITY.linear
+        || adjustment.translation != Vec3::ZERO
+        || offset != Vec3::ZERO
+    {
         return Err("Unsupported MAX Loft path placement adjustment".into());
     }
     let mut keys = Vec::new();
@@ -3517,7 +3593,8 @@ fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> 
             .ok_or("Invalid MAX Loft section path position")?;
         let position = f64::from(position.abs());
         let placement = chunks(value(&frame, 0x03e8).ok_or("Missing MAX Loft section placement")?)?;
-        if !has_identity_frame(&placement)? {
+        let (adjustment, offset) = loft_placement(&placement)?;
+        if offset != Vec3::ZERO || !supported_loft_section_frame(adjustment, count == 1) {
             return Err("Unsupported MAX Loft section placement adjustment".into());
         }
         let index = value(&placement, 0x03f2)
@@ -3525,9 +3602,17 @@ fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> 
             .filter(|&index| index > 0 && index as usize <= sections.len())
             .ok_or("Invalid MAX Loft section reference index")? as usize
             - 1;
-        keys.push((position, index));
+        keys.push(LoftSectionKey {
+            position,
+            section: index,
+            placement: adjustment,
+        });
     }
-    if keys.len() != count || keys[0].0 != 0.0 || keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    if keys.len() != count
+        || keys[0].position != 0.0
+        || keys
+            .windows(2)
+            .any(|pair| pair[0].position >= pair[1].position)
     {
         return Err("Invalid MAX Loft section order".into());
     }
@@ -3559,19 +3644,49 @@ fn loft_mesh(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<PolyMesh, String> 
         .iter()
         .map(|&index| loft_section(scene, scene.get(index)?))
         .collect::<Result<Vec<_>, _>>()?;
-    if count == 1 {
-        let (section, placement) = &sections[0];
+    let mut mesh = if count == 1 {
+        let key = &keys[0];
+        let (section, placement) = &sections[key.section];
+        let placement = key.placement.compose(*placement);
         let profile = sampled(section)
             .into_iter()
             .map(|p| placement.apply(p))
             .collect();
-        return sweep_loft(profile, path, steps, caps);
+        sweep_loft(profile, path, steps, caps)?
+    } else {
+        let shape_steps = (shape_steps as usize)
+            .checked_add(1)
+            .filter(|&n| n <= 128)
+            .ok_or("Unsupported MAX Loft shape steps")?;
+        sweep_loft_sections(&sections, &keys, path, shape_steps, steps, caps)?
+    };
+    // The saved path matrix is the sweep's working frame. Restore the
+    // generated rings to the spline's object space before the node PRS.
+    apply_mesh_placement(&mut mesh, frame.inverse()?)?;
+    Ok(mesh)
+}
+
+fn apply_mesh_placement(mesh: &mut PolyMesh, placement: Transform) -> Result<(), String> {
+    let [a, b, c] = placement.linear;
+    let [a, b, c] = [
+        Vec3::new(a[0], a[1], a[2]),
+        Vec3::new(b[0], b[1], b[2]),
+        Vec3::new(c[0], c[1], c[2]),
+    ];
+    let determinant = a.dot(b.cross(c));
+    if !determinant.is_finite() || determinant.abs() < 1e-15 {
+        return Err("Invalid or singular MAX object placement".into());
     }
-    let shape_steps = (shape_steps as usize)
-        .checked_add(1)
-        .filter(|&n| n <= 128)
-        .ok_or("Unsupported MAX Loft shape steps")?;
-    sweep_loft_sections(&sections, &keys, path, shape_steps, steps, caps)
+    for vertex in &mut mesh.verts {
+        *vertex = placement.apply(*vertex);
+    }
+    if determinant < 0.0 {
+        for face in &mut mesh.faces {
+            face.verts.reverse();
+            face.uvs.reverse();
+        }
+    }
+    Ok(())
 }
 
 struct Part {
@@ -3792,25 +3907,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
             }
         }
     }
-    let [a, b, c] = placement.linear;
-    let [a, b, c] = [
-        Vec3::new(a[0], a[1], a[2]),
-        Vec3::new(b[0], b[1], b[2]),
-        Vec3::new(c[0], c[1], c[2]),
-    ];
-    let determinant = a.dot(b.cross(c));
-    if !determinant.is_finite() || determinant.abs() < 1e-15 {
-        return Err("Invalid or singular MAX object placement".into());
-    }
-    for vertex in &mut mesh.verts {
-        *vertex = placement.apply(*vertex);
-    }
-    if determinant < 0.0 {
-        for face in &mut mesh.faces {
-            face.verts.reverse();
-            face.uvs.reverse();
-        }
-    }
+    apply_mesh_placement(&mut mesh, placement)?;
     let group = chain
         .iter()
         .map(|(name, _)| name.as_str())
@@ -4026,6 +4123,52 @@ mod tests {
     }
 
     #[test]
+    fn loft_keeps_original_path_space_and_authored_span_boundaries() {
+        let linear = |point| Knot {
+            point,
+            incoming: point,
+            outgoing: point,
+            linear: true,
+        };
+        let authored = [
+            Vec3::new(4.0, 5.0, 0.0),
+            Vec3::new(7.0, 9.0, 0.0),
+            Vec3::new(7.0, 9.0, 12.0),
+        ];
+        let frame = Transform {
+            linear: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: Vec3::new(10.0, -2.0, 6.0),
+        };
+        let normalized = authored.map(|p| linear(frame.apply(p)));
+        let profile =
+            [(-0.3, -0.2), (0.3, -0.2), (0.3, 0.2), (-0.3, 0.2)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        let mut mesh = sweep_loft(profile.to_vec(), &normalized, 2, [true, true]).unwrap();
+        apply_mesh_placement(&mut mesh, frame.inverse().unwrap()).unwrap();
+
+        assert_eq!(mesh.verts.len(), 20);
+        assert_eq!(mesh.faces.len(), 20);
+        for (ring, expected) in mesh.verts.chunks_exact(4).step_by(2).zip(authored) {
+            let center = ring.iter().copied().fold(Vec3::ZERO, |sum, p| sum + p) / 4.0;
+            assert!((center - expected).len() < 1e-9);
+        }
+        let keys = loft_path_parameters(&normalized, 2, &[0.5]).unwrap();
+        assert!((keys[2].0 - 5.0 / 17.0).abs() < 1e-9);
+        assert_eq!(keys[2].1, 1.0);
+        assert_eq!(keys[3].0, 0.5);
+    }
+
+    #[test]
+    fn loft_accepts_rigid_tilt_only_for_a_single_section() {
+        let frame = Transform {
+            linear: [[0.8, 0.0, -0.6], [0.0, 1.0, 0.0], [0.6, 0.0, 0.8]],
+            ..Transform::IDENTITY
+        };
+        assert!(supported_loft_section_frame(frame, true));
+        assert!(!supported_loft_section_frame(frame, false));
+        assert!((frame.apply(Vec3::new(1.0, 0.0, 0.0)) - Vec3::new(0.8, 0.0, 0.6)).len() < 1e-9);
+    }
+
+    #[test]
     fn loft_reuses_sections_at_exact_path_positions_and_caps_only_the_end() {
         let linear = |point| Knot {
             point,
@@ -4045,11 +4188,19 @@ mod tests {
         };
         let sections = [section(1.0), section(3.0)];
         let path = [linear(Vec3::ZERO), linear(Vec3::new(0.0, 0.0, 10.0))];
-        let keys = [(0.0, 0), (0.1, 0), (0.3, 1), (0.7, 0)];
+        let keys =
+            [(0.0, 0), (0.1, 0), (0.3, 1), (0.7, 0)].map(|(position, section)| LoftSectionKey {
+                position,
+                section,
+                placement: Transform {
+                    translation: Vec3::new(position * 2.0, 0.0, 0.0),
+                    ..Transform::IDENTITY
+                },
+            });
         let mesh = sweep_loft_sections(&sections, &keys, &path, 6, 5, [false, true]).unwrap();
 
         let expected = [
-            (0.0, 2.0),
+            (0.0_f64, 2.0),
             (1.0, 2.0),
             (2.0, 4.0),
             (3.0, 6.0),
@@ -4063,6 +4214,7 @@ mod tests {
         for (ring, (z, width)) in mesh.verts.chunks_exact(4).zip(expected) {
             assert!(ring.iter().all(|point| (point.z - z).abs() < 1e-9));
             assert!(((ring[1] - ring[0]).len() - width).abs() < 1e-9);
+            assert!(((ring[1].x + ring[0].x) * 0.5 - z.min(7.0) / 5.0).abs() < 1e-9);
         }
         assert_eq!(mesh.faces.len(), 4 * (expected.len() - 1) + 2);
         let last = 4 * (expected.len() - 1);

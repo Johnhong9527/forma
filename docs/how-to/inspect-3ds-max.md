@@ -118,15 +118,21 @@ that cross the axis, self-intersect in radius/height space, or twist
 sharply are rejected. Partial turns and non-mesh outputs are unsupported.
 See [Autodesk's Lathe reference](https://help.autodesk.com/cloudhelp/2022/ENU/3DSMax-Modifiers/files/GUID-9353AF31-45CC-48BA-8B94-2CC5E050F928.htm).
 
-Loft can reconstruct a preview sweep for an open single-segment path and
+Loft can reconstruct a preview sweep for an open path with up to 64 spans and
 one or more closed sections. It uses the saved section references, path
 transform and cap switches. Multiple sections must have corresponding
 knots with the same winding. The converter samples the cubic by estimated
 arc length, keeps the saved section positions and blends between their
-corresponding vertices. It transports the section frame along the path.
+corresponding vertices. It applies saved in-plane
+section matrices at each key before interpolation and can apply a rigid
+tilt to a single section. It transports the section frame along the path, keeping
+authored span boundaries. The saved path matrix sets the working frame.
+The rings return to spline object space before applying the scene node
+transform.
 Native 3ds Max tessellation and smoothing have not been verified for these
 previews. Non-neutral deformation curves, multiple contours per section,
-and non-default placement adjustments are unsupported.
+separate placement offsets, non-default path placement adjustments, and
+tilted multi-section profiles are unsupported.
 See [Autodesk's Loft path parameters](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Modeling/files/GUID-74A4B251-31F6-4661-8107-F925A3C4D859.htm)
 for the placement modes.
 

@@ -177,10 +177,38 @@ struct PackedGlbPrim {
     bmax: [f32; 3],
 }
 
+/// Return `true` when the packed triangle has an exactly zero cross product.
+/// Inputs are the final packed Float32 positions widened to Float64, so only
+/// genuinely degenerate output triangles are dropped.
+#[inline]
+fn packed_triangle_is_exact_zero_area(positions: &[[f32; 3]], tri: [u32; 3]) -> bool {
+    let p = |i: u32| -> [f64; 3] {
+        let v = positions[i as usize];
+        [v[0] as f64, v[1] as f64, v[2] as f64]
+    };
+    let [a, b, c] = [p(tri[0]), p(tri[1]), p(tri[2])];
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cross = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    cross == [0.0, 0.0, 0.0]
+}
+
 /// Build per-material-group compacted, unconditionally welded triangle primitives with
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
-fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+/// When `drop_exact_zero_area` is set, triangles whose packed positions have an
+/// exactly zero cross product are omitted after welding; packed vertices, normals,
+/// and UVs are otherwise left untouched.
+fn pack_glb_primitives(
+    mesh: &PolyMesh,
+    yup: bool,
+    scale: f64,
+    drop_exact_zero_area: bool,
+) -> Vec<PackedGlbPrim> {
     use std::collections::HashMap;
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
@@ -307,6 +335,11 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 tri_idx[slot] = idx;
             }
             if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
+                if drop_exact_zero_area
+                    && packed_triangle_is_exact_zero_area(&grp.positions, tri_idx)
+                {
+                    continue;
+                }
                 grp.indices.extend_from_slice(&tri_idx);
             }
         }
@@ -338,7 +371,7 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
 /// so vertex positions are scaled from `unit` to metres (normals are unaffected).
 pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
-    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit());
+    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit(), false);
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
@@ -561,6 +594,19 @@ pub fn write_scene_glb_bytes_with_options(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
 ) -> Result<Vec<u8>, String> {
+    write_scene_glb_bytes_with_options_cleanup(nodes, unit, opts, &[])
+}
+
+/// Scene GLB export that drops exact zero-area triangles from only the input scene-node
+/// indices listed in `degenerate_cleanup_nodes`. A deduplicated prototype is cleaned only
+/// when every non-empty source node referencing it is listed; a shared prototype with any
+/// unlisted source node keeps the old behaviour. All other export behaviour is unchanged.
+pub fn write_scene_glb_bytes_with_options_cleanup(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    degenerate_cleanup_nodes: &[usize],
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -571,6 +617,15 @@ pub fn write_scene_glb_bytes_with_options(
     if nodes.is_empty() {
         return Err("cannot export empty scene to GLB".into());
     }
+
+    // Deduplicated instances are emitted in input order for non-empty nodes only, so
+    // this list maps each instance back to its original scene-node index.
+    let nonempty_node_indices: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| !(node.mesh.faces.is_empty() || node.mesh.verts.is_empty()))
+        .map(|(index, _)| index)
+        .collect();
 
     let (prototypes, instances): (Vec<&std::sync::Arc<PolyMesh>>, Vec<DedupInstance<'_>>) =
         if opts.deduplicate {
@@ -604,6 +659,26 @@ pub fn write_scene_glb_bytes_with_options(
         return Err("scene had no non-empty meshes to export".into());
     }
 
+    let cleanup_nodes: std::collections::HashSet<usize> =
+        degenerate_cleanup_nodes.iter().copied().collect();
+    let mut proto_drop_exact_zero_area = vec![false; prototypes.len()];
+    if !cleanup_nodes.is_empty() {
+        let mut proto_referenced = vec![false; prototypes.len()];
+        let mut proto_all_opted_in = vec![true; prototypes.len()];
+        for (ii, inst) in instances.iter().enumerate() {
+            let opted_in = nonempty_node_indices
+                .get(ii)
+                .is_some_and(|index| cleanup_nodes.contains(index));
+            proto_referenced[inst.proto_idx] = true;
+            if !opted_in {
+                proto_all_opted_in[inst.proto_idx] = false;
+            }
+        }
+        for (pi, drop) in proto_drop_exact_zero_area.iter_mut().enumerate() {
+            *drop = proto_referenced[pi] && proto_all_opted_in[pi];
+        }
+    }
+
     let mut bin: Vec<u8> = Vec::new();
     let mut bviews: Vec<serde_json::Value> = Vec::new();
     let mut accessors: Vec<serde_json::Value> = Vec::new();
@@ -621,7 +696,7 @@ pub fn write_scene_glb_bytes_with_options(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        let packed = pack_glb_primitives(mesh, opts.yup, k, proto_drop_exact_zero_area[pi]);
         if packed.is_empty() {
             continue;
         }
@@ -1806,5 +1881,82 @@ pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result
             let supported = ".glb, .obj, .stl, .3mf, .step";
             Err(format!("unsupported export extension '.{ext}' (supported: {supported})"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
+    use std::sync::Arc;
+
+    /// A face whose corner 0 and 1 share a position but have distinct UVs keeps
+    /// distinct packed indices, so only the exact-zero cross test can drop it.
+    fn mesh_with_zero_area_triangle() -> PolyMesh {
+        let mut mesh = PolyMesh::new();
+        mesh.add_vert(Vec3::new(0.0, 0.0, 0.0));
+        mesh.add_vert(Vec3::new(0.0, 0.0, 0.0));
+        mesh.add_vert(Vec3::new(0.0, 1.0, 0.0));
+        let degenerate = mesh.add_face(vec![0, 1, 2], 0, None);
+        mesh.faces[degenerate].uvs = vec![[0.0, 0.0], [0.5, 0.0], [0.0, 1.0]];
+
+        mesh.add_vert(Vec3::new(2.0, 0.0, 0.0));
+        mesh.add_vert(Vec3::new(3.0, 0.0, 0.0));
+        mesh.add_vert(Vec3::new(2.0, 1.0, 0.0));
+        let valid = mesh.add_face(vec![3, 4, 5], 0, None);
+        mesh.faces[valid].uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        mesh
+    }
+
+    #[test]
+    fn zero_area_cleanup_drops_only_the_degenerate_triangle() {
+        let mesh = mesh_with_zero_area_triangle();
+        let old = pack_glb_primitives(&mesh, true, 1.0, false);
+        let cleaned = pack_glb_primitives(&mesh, true, 1.0, true);
+        assert_eq!(old.len(), 1);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(old[0].indices.len(), 6);
+        assert_eq!(cleaned[0].indices.len(), 3);
+        assert_eq!(cleaned[0].indices, old[0].indices[3..]);
+        // Packed per-corner attributes stay byte-identical.
+        assert_eq!(cleaned[0].positions, old[0].positions);
+        assert_eq!(cleaned[0].normals, old[0].normals);
+        assert_eq!(cleaned[0].uvs, old[0].uvs);
+        assert_eq!(cleaned[0].bmin, old[0].bmin);
+        assert_eq!(cleaned[0].bmax, old[0].bmax);
+    }
+
+    #[test]
+    fn zero_area_cleanup_only_marks_fully_opted_in_prototypes() {
+        let mesh = Arc::new(mesh_with_zero_area_triangle());
+        let nodes = [
+            SceneExportNode {
+                name: "shared_a",
+                group: None,
+                mesh: &mesh,
+                trs: Trs::IDENTITY,
+            },
+            SceneExportNode {
+                name: "shared_b",
+                group: None,
+                mesh: &mesh,
+                trs: Trs::IDENTITY,
+            },
+        ];
+        let opts = GlbSceneOptions {
+            yup: true,
+            ..Default::default()
+        };
+        let default_bytes =
+            write_scene_glb_bytes_with_options(&nodes, Unit::Meter, opts).unwrap();
+        // One unlisted referencing node keeps the shared prototype untouched.
+        let partial =
+            write_scene_glb_bytes_with_options_cleanup(&nodes, Unit::Meter, opts, &[0]).unwrap();
+        assert_eq!(partial, default_bytes);
+        // Every referencing node opted in: the zero-area triangle is dropped.
+        let cleaned =
+            write_scene_glb_bytes_with_options_cleanup(&nodes, Unit::Meter, opts, &[0, 1])
+                .unwrap();
+        assert!(cleaned.len() < default_bytes.len());
     }
 }

@@ -6,7 +6,7 @@ use crate::{
 };
 use forma_core::{
     PolyMesh, Unit,
-    export::write_scene_glb_bytes_with_options,
+    export::write_scene_glb_bytes_with_options_cleanup,
     instancing::{GlbSceneOptions, SceneExportNode, Trs},
     math::Vec3,
 };
@@ -4466,7 +4466,7 @@ fn apply_symmetry(
     modifier: &Chunk<'_>,
     application: &Chunk<'_>,
     mesh: &mut PolyMesh,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let refs = references(&fields(modifier)?)?;
     let [parameters, gizmo, u32::MAX] = refs.as_slice() else {
         return Err("Unsupported MAX Symmetry references".into());
@@ -4533,7 +4533,9 @@ fn apply_symmetry(
     let context =
         modifier_context(value(&app, 0x2510).ok_or("Missing MAX Symmetry context matrix")?)?;
     let object_to_gizmo = prs_transform(scene, *gizmo)?.inverse()?.compose(context);
-    mirror_mesh_in_frame(mesh, object_to_gizmo, keep_positive, weld == 1, threshold)
+    mirror_mesh_in_frame(mesh, object_to_gizmo, keep_positive, weld == 1, threshold)?;
+    // Only the observed static X-direction override needs final-GLB cleanup.
+    Ok(direction == 1)
 }
 
 /// Bounded preview of the observed planar X direction override.
@@ -4644,6 +4646,7 @@ struct Part {
     name: String,
     group: String,
     mesh: Arc<PolyMesh>,
+    drop_exact_zero_area: bool,
 }
 
 /// The radial Line path only owns an empty stack or a single UVW Map. Any
@@ -4831,6 +4834,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     };
     let mut edited_material = false;
     let mut used_symmetry = false;
+    let mut drop_exact_zero_area = false;
     for entry in upper.iter().rev() {
         let smoothing_before = mesh.faces.iter().any(|face| face.smoothing.is_some());
         let modifier = scene.get(entry.reference)?;
@@ -4866,7 +4870,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
                     .application
                     .as_ref()
                     .ok_or("Missing MAX Symmetry modifier context")?;
-                apply_symmetry(scene, modifier, application, &mut mesh)?;
+                drop_exact_zero_area |= apply_symmetry(scene, modifier, application, &mut mesh)?;
                 used_symmetry = true;
             }
             Some(EDIT_MESH | EDIT_POLY) if used_symmetry => {
@@ -4960,6 +4964,7 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
         name,
         group,
         mesh: Arc::new(mesh),
+        drop_exact_zero_area,
     })
 }
 
@@ -5018,13 +5023,19 @@ pub fn run(path: &Path, output: &Path, unit: Unit) -> Result<(), String> {
             trs: Trs::IDENTITY,
         })
         .collect();
-    let bytes = write_scene_glb_bytes_with_options(
+    let cleanup_nodes: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| part.drop_exact_zero_area.then_some(index))
+        .collect();
+    let bytes = write_scene_glb_bytes_with_options_cleanup(
         &nodes,
         unit,
         GlbSceneOptions {
             yup: true,
             ..Default::default()
         },
+        &cleanup_nodes,
     )?;
     glb_verify::inspect(&bytes)?;
     let mut writer = OpenOptions::new()

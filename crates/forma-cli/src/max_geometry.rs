@@ -1001,6 +1001,297 @@ fn build_profile_mesh(
     Ok(mesh)
 }
 
+/// Narrowly supported legacy version-0 Line renderer settings.
+///
+/// Autodesk stores the render-mesh switches separately from the shape data.
+/// This pilot only accepts the exact scalar layout below; anything else is
+/// rejected so the importer never guesses missing flags or a rectangular
+/// profile. `render_thickness` is a diameter, so it is halved for the radius.
+struct RadialLineSettings {
+    diameter: f64,
+    sides: u32,
+}
+
+/// Strict scalar reader for the legacy class-8 Line ParamBlock.
+///
+/// The generic `inline_parameters` helper intentionally keeps its permissive
+/// legacy behaviour for other modifiers. Line rendering needs a tighter
+/// contract: a valid version marker is required, and unknown, duplicated or
+/// animated scalar slots fail closed instead of being silently ignored.
+fn line_parameters<const N: usize>(params: &Chunk<'_>) -> Result<[Option<u32>; N], String> {
+    let parameters = fields(params)?;
+    let mut versions = parameters.iter().filter(|field| field.id == 0x0005);
+    let version = versions
+        .next()
+        .ok_or("Missing MAX Line parameter version marker")?;
+    if versions.next().is_some() {
+        return Err("Duplicate MAX Line parameter version marker".into());
+    }
+    if version.is_container || version.payload != [0, 0] {
+        return Err("Unsupported MAX Line parameter version marker".into());
+    }
+
+    let mut slots = [None; N];
+    for child in parameters.iter().filter(|child| child.id == 0x0002) {
+        if !child.is_container {
+            return Err("Unsupported MAX Line parameter slot container".into());
+        }
+        let parts = fields(child)?;
+        let mut indices = parts.iter().filter(|part| part.id == 0x0003);
+        let index = indices
+            .next()
+            .ok_or("Missing MAX Line parameter slot index")?;
+        if indices.next().is_some() {
+            return Err("Duplicate MAX Line parameter slot index".into());
+        }
+        if index.is_container || index.payload.len() != 4 {
+            return Err("Unsupported MAX Line parameter slot index".into());
+        }
+        let index = word(index.payload)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or("Unsupported MAX Line parameter slot index")?;
+        let slot = slots
+            .get_mut(index)
+            .ok_or_else(|| format!("Unknown MAX Line parameter slot {index}"))?;
+        if slot.is_some() {
+            return Err(format!("Duplicate MAX Line parameter slot {index}"));
+        }
+
+        // Only the two observed constant scalar tags are understood. A
+        // container or non-word payload indicates an attached animation or
+        // controller rather than a static value.
+        let mut scalars = parts
+            .iter()
+            .filter(|part| matches!(part.id, 0x0100 | 0x0101));
+        let scalar = scalars
+            .next()
+            .ok_or_else(|| format!("Missing or animated MAX Line parameter slot {index}"))?;
+        if scalars.next().is_some() {
+            return Err(format!("Duplicate MAX Line parameter scalar slot {index}"));
+        }
+        if parts
+            .iter()
+            .any(|part| (part.id & 0xff00) == 0x0100 && !matches!(part.id, 0x0100 | 0x0101))
+        {
+            return Err(format!("Unknown MAX Line parameter type for slot {index}"));
+        }
+        if scalar.is_container || scalar.payload.len() != 4 {
+            return Err(format!(
+                "Unsupported or animated MAX Line parameter slot {index}"
+            ));
+        }
+        *slot = word(scalar.payload);
+    }
+    Ok(slots)
+}
+
+/// Reads the first Line reference as a legacy class-8 ParamBlock. Returning
+/// `None` means the Line did not explicitly request a render mesh, so the
+/// existing spline/Extrude/Bevel stack must remain in charge.
+fn legacy_radial_render_settings(
+    scene: &Scene<'_>,
+    base: &Chunk<'_>,
+) -> Result<Option<RadialLineSettings>, String> {
+    if !base.is_container {
+        return Ok(None);
+    }
+    let parts = fields(base)?;
+    let Some(params_index) = node_reference(&parts, 0)? else {
+        return Ok(None);
+    };
+    let params = scene.get(params_index)?;
+    if scene.guid(params) != Some(8) {
+        return Ok(None);
+    }
+    let slots = line_parameters::<11>(params)?;
+
+    // Slots 6..10 are the render switches. If none are stored this is an
+    // ordinary Line; a partially stored switch layout is ambiguous.
+    let flags = [slots[6], slots[7], slots[8], slots[9], slots[10]];
+    if flags.iter().all(|flag| flag.is_none()) {
+        return Ok(None);
+    }
+    let [
+        Some(renderable),
+        Some(display_mesh),
+        Some(required),
+        Some(must_be_false),
+        Some(final_flag),
+    ] = flags
+    else {
+        return Err("Incomplete or animated MAX Line render flags".into());
+    };
+    // render_renderable is the master switch. When it is off the object is a
+    // normal Line and existing semantics apply.
+    match renderable {
+        0 => return Ok(None),
+        1 => {}
+        _ => return Err("Invalid MAX Line render-enable flag".into()),
+    }
+    if display_mesh != 1 || required != 1 || must_be_false != 0 || final_flag != 1 {
+        return Err("Unsupported MAX Line render flags (need 6,7,8=true, 9=false, 10=true)".into());
+    }
+
+    let scalar = |slot: usize| {
+        slots[slot].ok_or_else(|| format!("Incomplete or animated MAX Line renderer slot {slot}"))
+    };
+    let render_diameter = f32::from_bits(scalar(0)?);
+    if !render_diameter.is_finite() || render_diameter <= 0.0 {
+        return Err("Invalid MAX Line renderer diameter".into());
+    }
+    let render_sides = scalar(1)?;
+    if !(3..=64).contains(&render_sides) {
+        return Err("Unsupported MAX Line renderer side count".into());
+    }
+    let render_angle = f32::from_bits(scalar(2)?);
+    if !render_angle.is_finite() || render_angle != 0.0 {
+        return Err("Unsupported non-zero MAX Line renderer angle".into());
+    }
+    // Stored viewport settings must also be valid, but they may legitimately
+    // differ from the renderer settings. Only the renderer slots drive the
+    // exported mesh.
+    let viewport_diameter = f32::from_bits(scalar(3)?);
+    if !viewport_diameter.is_finite() || viewport_diameter <= 0.0 {
+        return Err("Invalid MAX Line viewport diameter".into());
+    }
+    let viewport_sides = scalar(4)?;
+    if !(3..=64).contains(&viewport_sides) {
+        return Err("Unsupported MAX Line viewport side count".into());
+    }
+    let viewport_angle = f32::from_bits(scalar(5)?);
+    if !viewport_angle.is_finite() || viewport_angle != 0.0 {
+        return Err("Unsupported non-zero MAX Line viewport angle".into());
+    }
+
+    Ok(Some(RadialLineSettings {
+        diameter: f64::from(render_diameter),
+        sides: render_sides,
+    }))
+}
+
+/// Only the narrow radial property record observed for two-knot Lines is
+/// accepted. Its 24-byte payload is six u32 words:
+/// `[version=1, 0, 0, f32(20.0)=0x41a00000, 0, 0]`.
+/// A four-byte `[1, 0, 0, 0]` leaf is a structural marker and may coexist with
+/// the property or appear on its own. An absent property chunk is also
+/// accepted; a different payload is treated as the rectangular variant and
+/// rejected.
+fn validate_radial_shape_property(payload: &[u8]) -> Result<bool, String> {
+    const RADIAL: [u32; 6] = [1, 0, 0, 0x41a0_0000, 0, 0];
+    const MARKER: [u32; 1] = [1];
+    let mut found = false;
+    for outer in chunks(payload)?
+        .into_iter()
+        .filter(|chunk| chunk.id == 0x2000 && chunk.is_container)
+    {
+        for inner in chunks(outer.payload)? {
+            // Geometry may itself be nested under 0x2000. Only a leaf child
+            // is a property or marker candidate.
+            if inner.id != 0x2000 || inner.is_container {
+                continue;
+            }
+            if inner.payload.len() == 4 {
+                let marker: [u32; 1] = words(inner.payload)?
+                    .try_into()
+                    .map_err(|_| "Invalid MAX Line structural marker".to_string())?;
+                if marker != MARKER {
+                    return Err("Unsupported MAX Line structural marker".into());
+                }
+                continue;
+            }
+            if inner.payload.len() != 24 {
+                return Err("Unsupported MAX Line radial property length".into());
+            }
+            let words: [u32; 6] = words(inner.payload)?
+                .try_into()
+                .map_err(|_| "Invalid MAX Line radial property".to_string())?;
+            if words != RADIAL {
+                return Err("Unsupported rectangular MAX Line render mesh".into());
+            }
+            if found {
+                return Err("Ambiguous MAX Line radial properties".into());
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Builds the radial render mesh for one open two-knot Line. The path must be
+/// a straight segment: either an explicitly linear segment or collinear,
+/// monotonically ordered Bezier handles. Bent paths are rejected. The tube
+/// reuses `mesh_for_profiles` for caps, outward winding and UVs.
+fn radial_line_mesh(
+    payload: &[u8],
+    settings: &RadialLineSettings,
+) -> Result<(PolyMesh, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let contours = spline_contours(payload)?;
+    let [contour] = contours.as_slice() else {
+        return Err("MAX renderable Line must contain exactly one contour".into());
+    };
+    if contour.closed {
+        return Err("MAX renderable Line must be open".into());
+    }
+    let [start, end] = contour.knots.as_slice() else {
+        return Err("MAX renderable Line must have exactly two knots".into());
+    };
+    let delta = end.point - start.point;
+    let length = delta.len();
+    if !length.is_finite() || length <= 1e-9 {
+        return Err("Degenerate MAX renderable Line".into());
+    }
+    if !start.linear {
+        let right = start.outgoing - start.point;
+        let left = end.incoming - start.point;
+        if !monotone_collinear_segment(delta, right, left) {
+            return Err("Bent MAX renderable Line is not supported".into());
+        }
+    }
+    if !validate_radial_shape_property(payload)? {
+        warnings.push(
+            "MAX Line radial property chunk absent; using the explicit renderer slots".into(),
+        );
+    }
+
+    let radius = settings.diameter / 2.0;
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err("Invalid MAX Line renderer radius".into());
+    }
+    let sides = settings.sides as usize;
+    let profile: Vec<Vec3> = (0..sides)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / sides as f64;
+            Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0)
+        })
+        .collect();
+    let mut mesh = mesh_for_profiles(
+        vec![profile],
+        &Extrude {
+            amount: length,
+            segments: 1,
+            cap_start: true,
+            cap_end: true,
+            uv: true,
+        },
+    )?;
+
+    let axis = delta / length;
+    let helper = if axis.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let u = axis.cross(helper).normalized();
+    let v = axis.cross(u);
+    let placement = Transform {
+        translation: start.point,
+        linear: [[u.x, v.x, axis.x], [u.y, v.y, axis.y], [u.z, v.z, axis.z]],
+    };
+    apply_mesh_placement(&mut mesh, placement)?;
+    Ok((mesh, warnings))
+}
+
 struct Bevel {
     levels: Vec<(f64, f64)>,
     cap_start: bool,
@@ -3928,6 +4219,16 @@ struct Part {
     mesh: Arc<PolyMesh>,
 }
 
+/// The radial Line path only owns an empty stack or a single UVW Map. Any
+/// other stack stays on the normal Extrude/Sweep/Lathe/Bevel path.
+fn radial_line_stack(scene: &Scene<'_>, stack: &[StackModifier<'_>]) -> bool {
+    stack.is_empty()
+        || (stack.len() == 1
+            && scene
+                .get(stack[0].reference)
+                .is_ok_and(|modifier| scene.guid(modifier) == Some(0xf72b1)))
+}
+
 fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Result<Part, String> {
     let name = utf16(value(node, 0x0962).ok_or("MAX mesh node has no name")?)?;
     let chain = parent_chain(scene, node)?;
@@ -3943,7 +4244,21 @@ fn convert_node(scene: &Scene<'_>, node: &[Chunk<'_>], object: &Chunk<'_>) -> Re
     let (base, stack) = modifier_stack(scene, object)?;
     let stack = stack.as_slice();
     let mut extrusion_ring_width = None;
-    let (mut mesh, upper) = if scene.guid(base) == Some(0xe44f10b3) {
+    // A Line with an explicit legacy radial render mesh is a tube, not an
+    // extruded profile. Only an empty stack or one UVW Map may follow it;
+    // working Extrude/Sweep/Lathe/Bevel stacks stay on the normal path.
+    let radial = if scene.guid(base) == Some(0x1040) && radial_line_stack(scene, stack) {
+        legacy_radial_render_settings(scene, base)?
+    } else {
+        None
+    };
+    let (mut mesh, upper) = if let Some(settings) = radial {
+        let (mesh, warnings) = radial_line_mesh(base.payload, &settings)?;
+        for warning in warnings {
+            eprintln!("WARNING: {name}: {warning}");
+        }
+        (mesh, stack)
+    } else if scene.guid(base) == Some(0xe44f10b3) {
         (editable_mesh(base, &name)?, stack)
     } else if matches!(scene.guid(base), Some(0x192f60981bf8338d | 0x5d21369a)) {
         (editable_poly(base, &name)?, stack)
@@ -5626,6 +5941,545 @@ mod tests {
             );
             let glb = forma_core::export::write_glb_bytes(&mesh, true).unwrap();
             assert!(glb_verify::inspect(&glb).is_ok());
+        }
+    }
+
+    fn max_chunk(id: u16, data: &[u8], container: bool) -> Vec<u8> {
+        let mut out = id.to_le_bytes().to_vec();
+        let size = (data.len() + 6) as u32 | (u32::from(container) << 31);
+        out.extend(size.to_le_bytes());
+        out.extend(data);
+        out
+    }
+
+    fn max_pack_words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn legacy_params_payload(slots: &[u32]) -> Vec<u8> {
+        let mut payload = max_chunk(0x0005, &[0, 0], false);
+        for (slot, value) in slots.iter().enumerate() {
+            let body = [
+                max_chunk(3, &(slot as u32).to_le_bytes(), false),
+                max_chunk(0x0100, &value.to_le_bytes(), false),
+            ]
+            .concat();
+            payload.extend(max_chunk(2, &body, true));
+        }
+        payload
+    }
+
+    fn render_line_payloads(
+        slots: &[u32],
+        property: Option<&[u32]>,
+        knots: &[([f32; 3], [f32; 3], [f32; 3])],
+        linear: bool,
+        closed: bool,
+    ) -> (Vec<Vec<u8>>, Vec<Class>) {
+        let mut packed = Vec::new();
+        for (point, incoming, outgoing) in knots {
+            packed.extend(max_pack_words(&[1, u32::from(linear), 0]));
+            packed.extend(
+                point
+                    .iter()
+                    .chain(incoming)
+                    .chain(outgoing)
+                    .flat_map(|value| value.to_le_bytes()),
+            );
+            packed.extend([0u8; 4]);
+        }
+        let contour = [
+            max_chunk(0x2900, &(knots.len() as u32).to_le_bytes(), false),
+            max_chunk(0x290a, &packed, false),
+            max_chunk(0x290d, &u32::from(closed).to_le_bytes(), false),
+        ]
+        .concat();
+        let mut shape = max_chunk(0x2801, &contour, true);
+        let mut properties = max_chunk(
+            0x2000,
+            &max_chunk(0x2000, &max_pack_words(&[1]), false),
+            true,
+        );
+        if let Some(property) = property {
+            properties.extend(max_chunk(
+                0x2000,
+                &max_chunk(0x2000, &max_pack_words(property), false),
+                true,
+            ));
+        }
+        shape.extend(properties);
+        let mut line = max_chunk(0x2034, &1u32.to_le_bytes(), false);
+        line.extend(shape);
+        let classes = vec![
+            Class {
+                name: "Line".into(),
+                guid: Some(0x1040),
+                super_id: None,
+            },
+            Class {
+                name: "ParamBlock".into(),
+                guid: Some(8),
+                super_id: Some(8),
+            },
+        ];
+        (vec![line, legacy_params_payload(slots)], classes)
+    }
+
+    fn line_scene<'a>(payloads: &'a [Vec<u8>], classes: &'a [Class]) -> Scene<'a> {
+        Scene {
+            records: payloads
+                .iter()
+                .enumerate()
+                .map(|(id, payload)| Chunk {
+                    id: id as u16,
+                    payload: payload.as_slice(),
+                    is_container: true,
+                })
+                .collect(),
+            classes,
+        }
+    }
+
+    fn line_settings(
+        slots: &[u32],
+        property: Option<&[u32]>,
+        knots: &[([f32; 3], [f32; 3], [f32; 3])],
+        linear: bool,
+        closed: bool,
+    ) -> Result<Option<RadialLineSettings>, String> {
+        let (payloads, classes) = render_line_payloads(slots, property, knots, linear, closed);
+        let scene = line_scene(&payloads, &classes);
+        legacy_radial_render_settings(&scene, &scene.records[0])
+    }
+
+    fn line_mesh(
+        slots: &[u32],
+        property: Option<&[u32]>,
+        knots: &[([f32; 3], [f32; 3], [f32; 3])],
+        linear: bool,
+        closed: bool,
+    ) -> Result<(PolyMesh, Vec<String>), String> {
+        let (payloads, classes) = render_line_payloads(slots, property, knots, linear, closed);
+        let scene = line_scene(&payloads, &classes);
+        let settings = legacy_radial_render_settings(&scene, &scene.records[0])?
+            .ok_or_else(|| "Line did not request a radial render mesh".to_string())?;
+        radial_line_mesh(scene.records[0].payload, &settings)
+    }
+
+    fn straight_line_knots() -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
+        vec![
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 10.0], [0.0, 0.0, 10.0], [0.0, 0.0, 10.0]),
+        ]
+    }
+
+    fn radial_line_slots() -> [u32; 11] {
+        let diameter = 2.0f32.to_bits();
+        [diameter, 8, 0, diameter, 8, 0, 1, 1, 1, 0, 1]
+    }
+
+    #[test]
+    fn legacy_line_renderer_accepts_only_the_narrow_radial_layout() {
+        let knots = straight_line_knots();
+        let slots = radial_line_slots();
+        let radial = [1, 0, 0, 0x41a0_0000, 0, 0];
+        let settings = line_settings(&slots, Some(&radial), &knots, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.sides, 8);
+        assert!((settings.diameter - 2.0).abs() < 1e-6);
+
+        // The property chunk may be absent in another radial variant.
+        assert!(
+            line_settings(&slots, None, &knots, true, false)
+                .unwrap()
+                .is_some()
+        );
+
+        // Disabled renderer / display mesh are not render-mesh requests.
+        let mut disabled = slots;
+        disabled[6] = 0;
+        assert!(
+            line_settings(&disabled, None, &knots, true, false)
+                .unwrap()
+                .is_none()
+        );
+        let mut no_display = slots;
+        no_display[7] = 0;
+        assert!(line_settings(&no_display, None, &knots, true, false).is_err());
+
+        // The required switch pattern is exact.
+        for (index, value) in [(8, 0u32), (9, 1), (10, 0)] {
+            let mut bad = slots;
+            bad[index] = value;
+            assert!(line_settings(&bad, None, &knots, true, false).is_err());
+        }
+        // Invalid master/display flag values fail closed instead of silently
+        // falling back to the ordinary Line path.
+        for (index, value) in [(6, 2u32), (7, 2)] {
+            let mut bad = slots;
+            bad[index] = value;
+            assert!(line_settings(&bad, None, &knots, true, false).is_err());
+        }
+
+        // Partially stored flags are ambiguous; all-absent flags are simply
+        // an ordinary Line with no render-mesh request.
+        assert!(line_settings(&slots[..10], None, &knots, true, false).is_err());
+        assert!(
+            line_settings(&slots[..5], None, &knots, true, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Stored viewport settings may differ from the renderer settings, but
+        // they must still be valid. Slots 3..5 never drive the exported mesh.
+        let mut viewport = slots;
+        viewport[0] = 5.0f32.to_bits();
+        viewport[1] = 12;
+        viewport[3] = 1.0f32.to_bits();
+        viewport[4] = 12;
+        viewport[5] = 0;
+        let settings = line_settings(&viewport, None, &knots, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.sides, 12);
+        assert!((settings.diameter - 5.0).abs() < 1e-6);
+        for (slot, value) in [
+            (3, 0.0f32.to_bits()),
+            (3, (-1.0f32).to_bits()),
+            (3, f32::INFINITY.to_bits()),
+            (4, 2),
+            (4, 65),
+            (5, 0.5f32.to_bits()),
+        ] {
+            let mut bad = slots;
+            bad[slot] = value;
+            assert!(line_settings(&bad, None, &knots, true, false).is_err());
+        }
+
+        // Renderer scalar values are validated too.
+        for (slot, value) in [
+            (0, 0.0f32.to_bits()),
+            (0, (-1.0f32).to_bits()),
+            (0, f32::INFINITY.to_bits()),
+            (1, 2),
+            (1, 65),
+            (2, 0.5f32.to_bits()),
+        ] {
+            let mut bad = slots;
+            bad[slot] = value;
+            bad[slot + 3] = value;
+            assert!(line_settings(&bad, None, &knots, true, false).is_err());
+        }
+    }
+
+    #[test]
+    fn radial_line_mesh_accepts_variants_and_rejects_rectangles_or_bent_paths() {
+        let slots = radial_line_slots();
+        let knots = straight_line_knots();
+        let radial = [1, 0, 0, 0x41a0_0000, 0, 0];
+        let (mesh, warnings) = line_mesh(&slots, Some(&radial), &knots, true, false).unwrap();
+        assert_eq!(mesh.verts.len(), 16);
+        assert!(warnings.is_empty());
+
+        let (_, absent) = line_mesh(&slots, None, &knots, true, false).unwrap();
+        assert!(absent.iter().any(|warning| warning.contains("absent")));
+
+        for property in [
+            vec![1, 0, 0, 0x41a0_0000, 0, 1],
+            vec![1, 0, 0, 0x41a0_0000, 0],
+            vec![1, 0, 0, 0x41a0_0000, 0, 0, 0],
+        ] {
+            assert!(line_mesh(&slots, Some(&property), &knots, true, false).is_err());
+        }
+
+        // Collinear monotone Bezier handles are an ordinary straight segment
+        // and do not need a notice.
+        let collinear = vec![
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 3.0]),
+            ([0.0, 0.0, 10.0], [0.0, 0.0, 7.0], [0.0, 0.0, 10.0]),
+        ];
+        let (_, bezier_warnings) =
+            line_mesh(&slots, Some(&radial), &collinear, false, false).unwrap();
+        assert!(bezier_warnings.is_empty());
+
+        // A genuinely bent two-knot path is rejected.
+        let bent = vec![
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+            ([0.0, 0.0, 10.0], [0.0, 0.0, 7.0], [0.0, 0.0, 10.0]),
+        ];
+        assert!(line_mesh(&slots, None, &bent, false, false).is_err());
+
+        // Wrong knot count, closed contours and zero-length paths are rejected.
+        let three = vec![
+            ([0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]),
+            ([0.0, 0.0, 5.0], [0.0; 3], [0.0; 3]),
+            ([0.0, 0.0, 10.0], [0.0; 3], [0.0; 3]),
+        ];
+        assert!(line_mesh(&slots, None, &three, true, false).is_err());
+        assert!(line_mesh(&slots, None, &knots, true, true).is_err());
+        let zero = vec![
+            ([0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]),
+            ([0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]),
+        ];
+        assert!(line_mesh(&slots, None, &zero, true, false).is_err());
+    }
+
+    fn radial_property_chunks(entries: &[&[u32]]) -> Vec<u8> {
+        entries
+            .iter()
+            .flat_map(|words| {
+                max_chunk(
+                    0x2000,
+                    &max_chunk(0x2000, &max_pack_words(words), false),
+                    true,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn radial_property_accepts_the_structural_marker_and_rejects_duplicates() {
+        let radial = [1, 0, 0, 0x41a0_0000, 0, 0];
+        let marker = [1];
+
+        // The marker may appear alone or coexist with the radial property.
+        assert!(!validate_radial_shape_property(&radial_property_chunks(&[&marker])).unwrap());
+        assert!(
+            validate_radial_shape_property(&radial_property_chunks(&[&marker, &radial])).unwrap()
+        );
+        assert!(validate_radial_shape_property(&radial_property_chunks(&[&radial])).unwrap());
+        assert!(
+            validate_radial_shape_property(&radial_property_chunks(&[&marker, &radial, &marker]))
+                .unwrap()
+        );
+
+        // Two candidate properties are ambiguous even when they are identical.
+        assert!(
+            validate_radial_shape_property(&radial_property_chunks(&[&marker, &radial, &radial]))
+                .is_err()
+        );
+        assert!(validate_radial_shape_property(&radial_property_chunks(&[&[2, 0, 0, 0]])).is_err());
+    }
+
+    fn line_slot(index: u32, typed: u16, value: &[u8]) -> Vec<u8> {
+        let body = [
+            max_chunk(3, &index.to_le_bytes(), false),
+            max_chunk(typed, value, false),
+        ]
+        .concat();
+        max_chunk(2, &body, true)
+    }
+
+    #[test]
+    fn line_parameters_fail_closed_on_marker_and_slot_damage() {
+        let value = 7u32.to_le_bytes();
+        let marker = max_chunk(0x0005, &[0, 0], false);
+        let valid = [marker.clone(), line_slot(0, 0x0100, &value)].concat();
+        assert_eq!(
+            line_parameters::<1>(&Chunk {
+                id: 0,
+                payload: &valid,
+                is_container: true,
+            })
+            .unwrap(),
+            [Some(7)]
+        );
+
+        // Missing, malformed and duplicated version markers fail closed.
+        assert!(
+            line_parameters::<1>(&Chunk {
+                id: 0,
+                payload: &line_slot(0, 0x0100, &value),
+                is_container: true,
+            })
+            .is_err()
+        );
+        for version in [
+            max_chunk(0x0005, &[0, 1], false),
+            max_chunk(0x0005, &[0, 0, 0, 0], false),
+        ] {
+            let payload = [version, line_slot(0, 0x0100, &value)].concat();
+            assert!(
+                line_parameters::<1>(&Chunk {
+                    id: 0,
+                    payload: &payload,
+                    is_container: true,
+                })
+                .is_err()
+            );
+        }
+
+        // Duplicate or unknown slots and unknown typed scalars are rejected.
+        for payload in [
+            [
+                marker.clone(),
+                line_slot(0, 0x0100, &value),
+                line_slot(0, 0x0101, &value),
+            ]
+            .concat(),
+            [marker.clone(), line_slot(0, 0x0102, &value)].concat(),
+            [marker.clone(), line_slot(4, 0x0100, &value)].concat(),
+        ] {
+            assert!(
+                line_parameters::<1>(&Chunk {
+                    id: 0,
+                    payload: &payload,
+                    is_container: true,
+                })
+                .is_err()
+            );
+        }
+
+        // Two typed scalars in one entry are a duplicate.
+        let duplicate = [
+            marker.clone(),
+            max_chunk(
+                2,
+                &[
+                    max_chunk(3, &0u32.to_le_bytes(), false),
+                    max_chunk(0x0100, &value, false),
+                    max_chunk(0x0101, &value, false),
+                ]
+                .concat(),
+                true,
+            ),
+        ]
+        .concat();
+        assert!(
+            line_parameters::<1>(&Chunk {
+                id: 0,
+                payload: &duplicate,
+                is_container: true,
+            })
+            .is_err()
+        );
+
+        // An attached controller/animation is a container or a non-word value.
+        for scalar in [
+            max_chunk(0x0100, &value, true),
+            max_chunk(0x0100, &[0, 0, 0, 0, 0, 0, 0, 0], false),
+        ] {
+            let payload = [
+                marker.clone(),
+                max_chunk(
+                    2,
+                    &[max_chunk(3, &0u32.to_le_bytes(), false), scalar].concat(),
+                    true,
+                ),
+            ]
+            .concat();
+            assert!(
+                line_parameters::<1>(&Chunk {
+                    id: 0,
+                    payload: &payload,
+                    is_container: true,
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn radial_line_stack_accepts_only_empty_or_one_uvw_map() {
+        let classes = [
+            Class {
+                name: "UVW Map".into(),
+                guid: Some(0xf72b1),
+                super_id: None,
+            },
+            Class {
+                name: "Extrude".into(),
+                guid: Some(0xa0),
+                super_id: None,
+            },
+        ];
+        let records = vec![
+            Chunk {
+                id: 0,
+                payload: &[],
+                is_container: true,
+            },
+            Chunk {
+                id: 1,
+                payload: &[],
+                is_container: true,
+            },
+        ];
+        let scene = Scene {
+            records,
+            classes: &classes,
+        };
+        let entry = |reference: u32| StackModifier {
+            reference,
+            application: None,
+        };
+        assert!(radial_line_stack(&scene, &[]));
+        assert!(radial_line_stack(&scene, &[entry(0)]));
+        assert!(!radial_line_stack(&scene, &[entry(1)]));
+        assert!(!radial_line_stack(&scene, &[entry(0), entry(1)]));
+        assert!(!radial_line_stack(&scene, &[entry(9)]));
+    }
+
+    #[test]
+    fn radial_line_mesh_builds_watertight_capped_tube_with_seam_uvs() {
+        let slots = radial_line_slots();
+        let knots = straight_line_knots();
+        let (mesh, _) = line_mesh(&slots, None, &knots, true, false).unwrap();
+        let sides = 8;
+        assert_eq!(mesh.verts.len(), 2 * sides);
+        assert_eq!(mesh.faces.len(), 3 * sides - 4);
+
+        let mut uses = std::collections::HashMap::new();
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        for (index, face) in mesh.faces.iter().enumerate() {
+            assert_eq!(face.uvs.len(), face.verts.len());
+            for (&a, &b) in face.verts.iter().zip(face.verts.iter().cycle().skip(1)) {
+                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+            let normal = mesh.face_normal(index);
+            assert!(normal.len() > 0.5);
+            if face.verts.len() == 4 {
+                let center = mesh.face_centroid(index);
+                assert!(normal.x * center.x + normal.y * center.y > 0.0);
+                for uv in &face.uvs {
+                    assert!((0.0..=1.0).contains(&uv[0]));
+                    min_u = min_u.min(uv[0]);
+                    max_u = max_u.max(uv[0]);
+                }
+            } else {
+                let z = mesh.verts[face.verts[0]].z;
+                assert_eq!(z, if normal.z < 0.0 { 0.0 } else { 10.0 });
+            }
+        }
+        assert!(uses.values().all(|&count| count == 2));
+        assert_eq!((min_u, max_u), (0.0, 1.0));
+    }
+
+    #[test]
+    fn uvw_projection_reuses_the_existing_pass_on_a_radial_line() {
+        let slots = radial_line_slots();
+        let knots = straight_line_knots();
+        let (mut mesh, _) = line_mesh(&slots, None, &knots, true, false).unwrap();
+        UvwMap {
+            projection: Projection::Planar,
+            object_to_gizmo: Transform::IDENTITY,
+            tile: [1.0, 1.0],
+            flip: [false, false],
+        }
+        .apply(&mut mesh)
+        .unwrap();
+        for face in &mesh.faces {
+            assert_eq!(face.uvs.len(), face.verts.len());
+            for (&index, &uv) in face.verts.iter().zip(&face.uvs) {
+                let point = mesh.verts[index];
+                assert!((uv[0] - (point.x + 0.5) as f32).abs() < 1e-6);
+                assert!((uv[1] - (0.5 - point.y) as f32).abs() < 1e-6);
+            }
         }
     }
 }

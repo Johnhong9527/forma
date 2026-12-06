@@ -86,9 +86,11 @@ the extended layouts for boundary contact throughout each offset,
 including between saved levels. Collapsed or intersecting outlines are
 rejected. A zero-height offset creates a planar shelf when it does not
 overlap another shelf or an end cap. Multi-segment curved level transitions,
-height reversals, smoothing and automatic intersection correction are
-unsupported. Curved sides with multiple segments are rejected rather than
-approximated.
+height reversals and automatic intersection correction are unsupported.
+When Smooth Levels is enabled, all generated side faces share one smoothing
+group and both caps use a disjoint group, matching the documented side/cap
+separation; this is not a claim of native 3ds Max face-mask parity. Curved
+sides with multiple segments are rejected rather than approximated.
 The generated UVs are suitable for basic previews. See the
 [Autodesk Bevel modifier reference](https://help.autodesk.com/cloudhelp/2023/ENU/3DSMax-Modifiers/files/GUID-B6EE1235-A845-4092-8488-ECC2513A12BC.htm)
 for the level behavior.

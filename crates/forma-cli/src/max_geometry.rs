@@ -757,7 +757,7 @@ fn mesh_for_profiles(loops: Vec<Vec<Vec3>>, settings: &Extrude) -> Result<PolyMe
         return Err("MAX spline is degenerate or exceeds the mesh budget".into());
     }
     let layout = classify_profiles(&loops)?;
-    build_profile_mesh(loops, layout, settings, None)
+    build_profile_mesh(loops, layout, settings, None, None)
 }
 
 fn extrude_splines(contours: Vec<SplineContour>, settings: &Extrude) -> Result<PolyMesh, String> {
@@ -838,6 +838,9 @@ fn build_profile_mesh(
     layout: ProfileLayout,
     settings: &Extrude,
     mut levels: Option<Vec<Vec<Vec<Vec3>>>>,
+    // Optional `(side, cap)` smoothing groups. Bevel uses this to keep all
+    // generated sides in one group and every cap in a disjoint group.
+    smoothing: Option<(u32, u32)>,
 ) -> Result<PolyMesh, String> {
     use std::ops::Range;
     let count: usize = loops.iter().map(Vec::len).sum();
@@ -915,6 +918,9 @@ fn build_profile_mesh(
             }
         }
     }
+    // All side quads are emitted above; caps are appended below. This is the
+    // explicit construction boundary used to assign disjoint smoothing.
+    let side_faces = mesh.faces.len();
     let cap_triangles = |contour: &[Vec3], ranges: &[Range<usize>]| -> Result<Vec<usize>, String> {
         let mut triangles = Vec::new();
         for (outer, range) in ranges.iter().enumerate() {
@@ -996,6 +1002,14 @@ fn build_profile_mesh(
                     uv,
                 );
             }
+        }
+    }
+    if let Some((side_group, cap_group)) = smoothing {
+        for face in &mut mesh.faces[..side_faces] {
+            face.smoothing = Some(side_group);
+        }
+        for face in &mut mesh.faces[side_faces..] {
+            face.smoothing = Some(cap_group);
         }
     }
     Ok(mesh)
@@ -1297,7 +1311,16 @@ struct Bevel {
     cap_start: bool,
     cap_end: bool,
     uv: bool,
+    smooth: bool,
 }
+
+/// Smoothing groups for Bevel's documented `Smooth_Levels` preview.
+///
+/// Sides across every level share one group. Both caps share a disjoint group
+/// so they never smooth into the sides. This reproduces only the documented
+/// side/cap separation, not native 3ds Max face-mask parity.
+const BEVEL_SIDE_SMOOTHING: u32 = 1 << 0;
+const BEVEL_CAP_SMOOTHING: u32 = 1 << 1;
 
 fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String> {
     let refs = references(&fields(record)?)?;
@@ -1320,9 +1343,7 @@ fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String
         Some(1) => Ok(true),
         _ => Err("Unsupported Bevel flag value"),
     };
-    if flag(5)? {
-        return Err("Unsupported Bevel smoothing".into());
-    }
+    let smooth = flag(5)?;
     let number = |idx: usize| {
         slots[idx]
             .map(f32::from_bits)
@@ -1344,6 +1365,7 @@ fn bevel_settings(scene: &Scene<'_>, record: &Chunk<'_>) -> Result<Bevel, String
         cap_start,
         cap_end,
         uv: flag(6)?,
+        smooth,
     })
 }
 
@@ -1695,6 +1717,9 @@ fn mesh_for_bevel(mut outlines: Vec<Vec<Vec3>>, settings: &Bevel) -> Result<Poly
             uv: settings.uv,
         },
         Some(rings),
+        settings
+            .smooth
+            .then_some((BEVEL_SIDE_SMOOTHING, BEVEL_CAP_SMOOTHING)),
     )
 }
 
@@ -3929,6 +3954,7 @@ fn sweep_loft_sections(
             uv: true,
         },
         Some(levels),
+        None,
     )?;
     place_loft_rings(
         &mut mesh,
@@ -5582,6 +5608,7 @@ mod tests {
             cap_start: true,
             cap_end: true,
             uv: true,
+            smooth: false,
         };
         let mesh = mesh_for_bevel(vec![outline], &settings).unwrap();
         assert_eq!(mesh.verts.len(), 12);
@@ -5618,6 +5645,7 @@ mod tests {
             cap_start: true,
             cap_end: true,
             uv: true,
+            smooth: false,
         };
         assert!(mesh_for_bevel(vec![outline.clone()], &settings).is_ok());
         settings.levels[1].1 = 0.51;
@@ -5655,6 +5683,7 @@ mod tests {
                 cap_start: true,
                 cap_end: true,
                 uv: true,
+                smooth: false,
             },
         )
         .unwrap();
@@ -5687,6 +5716,7 @@ mod tests {
             cap_start: true,
             cap_end: true,
             uv: true,
+            smooth: false,
         };
         let mesh = mesh_for_bevel(outlines.clone(), &settings).unwrap();
         let mut uses = std::collections::HashMap::new();
@@ -5718,6 +5748,7 @@ mod tests {
             cap_start: true,
             cap_end: true,
             uv: true,
+            smooth: false,
         };
         let mesh = mesh_for_bevel(vec![points.clone()], &settings).unwrap();
         for (ring, (height, width)) in
@@ -5745,28 +5776,70 @@ mod tests {
     }
 
     #[test]
-    fn bevel_accepts_legacy_curved_sides_only_with_one_segment() {
-        fn bevel_from_slots(slots: &[u32]) -> Result<Bevel, String> {
-            let payloads = [
-                max_chunk(0x2034, &1_u32.to_le_bytes(), false),
-                legacy_params_payload(slots),
-            ];
-            let classes = [
-                Class {
-                    name: "Bevel".into(),
-                    guid: Some(0x7f9e00001017),
-                    super_id: None,
-                },
-                Class {
-                    name: "ParamBlock".into(),
-                    guid: Some(8),
-                    super_id: Some(8),
-                },
-            ];
-            let scene = line_scene(&payloads, &classes);
-            bevel_settings(&scene, &scene.records[0])
+    fn bevel_smooth_levels_keeps_geometry_and_separates_sides_from_caps() {
+        let outline = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .to_vec();
+        let mut slots = [
+            1,
+            1,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            1,
+            1.0_f32.to_bits(),
+            0.0_f32.to_bits(),
+            0,
+            0,
+            0,
+        ];
+        let plain_settings = bevel_from_slots(&slots).unwrap();
+        assert!(!plain_settings.smooth);
+        let plain = mesh_for_bevel(vec![outline.clone()], &plain_settings).unwrap();
+        slots[5] = 1;
+        let smooth_settings = bevel_from_slots(&slots).unwrap();
+        assert!(smooth_settings.smooth);
+        let smooth = mesh_for_bevel(vec![outline], &smooth_settings).unwrap();
+
+        // The flag changes only smoothing, never positions, topology or UVs.
+        assert_eq!(smooth.verts, plain.verts);
+        assert_eq!(smooth.faces.len(), plain.faces.len());
+        for (smooth_face, plain_face) in smooth.faces.iter().zip(&plain.faces) {
+            assert_eq!(smooth_face.verts, plain_face.verts);
+            assert_eq!(smooth_face.uvs, plain_face.uvs);
+            assert!(plain_face.smoothing.is_none());
         }
 
+        // Two intervals over a four-corner contour emit eight side quads
+        // before both caps, matching build_profile_mesh's construction order.
+        let side_faces = 4 * (smooth_settings.levels.len() - 1);
+        let side_group = smooth.faces[0].smoothing.expect("sides are smoothed");
+        assert!(
+            smooth.faces[..side_faces]
+                .iter()
+                .all(|face| face.smoothing == Some(side_group))
+        );
+        let cap_group = smooth.faces[side_faces]
+            .smoothing
+            .expect("caps are grouped");
+        assert_ne!(cap_group, side_group);
+        assert!(
+            !smooth.faces[side_faces..].is_empty()
+                && smooth.faces[side_faces..]
+                    .iter()
+                    .all(|face| face.smoothing == Some(cap_group))
+        );
+    }
+
+    #[test]
+    fn bevel_accepts_legacy_curved_sides_only_with_one_segment() {
         let linear = [
             1,
             1,
@@ -6041,6 +6114,27 @@ mod tests {
             payload.extend(max_chunk(2, &body, true));
         }
         payload
+    }
+
+    fn bevel_from_slots(slots: &[u32]) -> Result<Bevel, String> {
+        let payloads = [
+            max_chunk(0x2034, &1_u32.to_le_bytes(), false),
+            legacy_params_payload(slots),
+        ];
+        let classes = [
+            Class {
+                name: "Bevel".into(),
+                guid: Some(0x7f9e00001017),
+                super_id: None,
+            },
+            Class {
+                name: "ParamBlock".into(),
+                guid: Some(8),
+                super_id: Some(8),
+            },
+        ];
+        let scene = line_scene(&payloads, &classes);
+        bevel_settings(&scene, &scene.records[0])
     }
 
     fn render_line_payloads(
